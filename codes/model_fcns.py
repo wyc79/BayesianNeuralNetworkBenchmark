@@ -1,0 +1,382 @@
+from imp import load_module
+import os
+from xmlrpc.client import Boolean
+import torch
+
+import tqdm
+import time
+import numpy as np
+import torch.nn as nn
+import torchbnn as bnn
+import matplotlib.pyplot as plt
+
+from torch import autograd
+from torchhk import transform_model
+# from torchvision import transforms, datasets
+from torch.utils.data import DataLoader, random_split, WeightedRandomSampler
+from torchvision.models import resnet50, ResNet50_Weights, inception_v3
+# from torchvision.transforms.autoaugment import InterpolationMode
+from torch.nn.functional import one_hot
+from sklearn.metrics import f1_score
+
+# __all__ = ["train", "param_summary", "validate", "build_net", "save_net", "load_net", "select_hyper"]
+
+######
+# Building and saving net
+# general set up:
+# if bayesian or bayes = 0: non-Bayesian (frequentist)
+# if bayesian or bayes = 1: fully Bayesian
+# if bayesian or bayes = 2: partially Bayesian (only the final FC)
+#####
+net_structure = resnet50
+
+def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False):
+    net = net_structure(weights=weights)
+    net.fc = nn.Sequential(nn.Linear(net.fc.in_features, num_classes), nn.LogSoftmax(1))
+    if bayesian == 1:
+        net = to_bnn(net, inplace=inplace)
+    elif bayesian == 2:
+        net = to_bnn_partial(net, inplace=inplace)
+    return net, weights
+
+def save_net(net, path):
+    torch.save(net.state_dict(), path)
+    print(f"Model saved to {path}")
+
+def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False):
+    net, _ = build_net(bayesian=bayesian, weights=weights, num_classes=num_classes, inplace=inplace)
+    net.load_state_dict(torch.load(path))
+    return net
+
+def to_bnn(net, inplace=False):
+    net = transform_model(net, nn.Conv2d, bnn.BayesConv2d, inplace=inplace,
+                args={"prior_mu":0, "prior_sigma":0.1, "in_channels" : ".in_channels",
+                      "out_channels" : ".out_channels", "kernel_size" : ".kernel_size",
+                      "stride" : ".stride", "padding" : ".padding", "bias":".bias"
+                     }, 
+                attrs={"weight_mu" : ".weight"})
+    net = transform_model(net, nn.Linear, bnn.BayesLinear, inplace=inplace,
+            args={"prior_mu":0, "prior_sigma":0.1, "in_features" : ".in_features",
+                  "out_features" : ".out_features", "bias":".bias"
+                 }, 
+            attrs={"weight_mu" : ".weight"})
+    net = transform_model(net, nn.BatchNorm2d, bnn.BayesBatchNorm2d, inplace=inplace,
+            args={"prior_mu": 1.25, "prior_sigma": 1.0, "num_features" : ".num_features",
+                  "eps": ".eps", "momentum": ".momentum", "affine": ".affine",
+                  "track_running_stats": ".track_running_stats"
+                },
+            attrs={"weight_mu" : ".weight"})
+    return net
+
+def to_bnn_partial(net, inplace=False):
+    net = transform_model(net, nn.Linear, bnn.BayesLinear, inplace=inplace,
+            args={"prior_mu":0, "prior_sigma":0.1, "in_features" : ".in_features",
+                  "out_features" : ".out_features", "bias":".bias"
+                 }, 
+            attrs={"weight_mu" : ".weight"})
+    return net
+
+
+def param_summary(model, reqs = ["weight", "bn"], output = False):
+    """
+    produce a summary of models
+    model
+    reqs: requirements in array of strings
+    use 'weight_mu' for bayesian
+    """
+    all_means = []
+    all_vars = []
+    for name, param in model.named_parameters():
+        if param.requires_grad and all(r in name for r in reqs):
+            all_means += [torch.mean(param.data).item()]
+            all_vars += [torch.var(param.data).item()]
+    if output:
+        return np.array(all_means), np.array(all_vars)
+    else:
+        print(f"Summarized {reqs}")
+        print(f"mean of Mean: {np.mean(all_means):.6f}; var. of Mean: {np.var(all_means):.6f}")
+        print(f"mean of Variance: {np.mean(all_vars):.6f}; var. of Variance: {np.var(all_vars):.6f}")
+
+######
+# training and validating the model
+#####
+
+
+def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
+    nll = nn.NLLLoss()
+    bkl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=True)
+    nnkl = nn.KLDivLoss(reduction = "batchmean", log_target=True)
+    if bayes:
+        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * bkl(model)
+    else:
+        y_hot = one_hot(y, num_classes)
+        # loss = nll(pred, y)
+        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * nnkl(pred.long(), y_hot)
+    return loss
+
+def get_loader(dataset, batch_size, class_weight=None, **kwargs):
+    n = len(dataset)
+    if class_weight is None:
+        _, count = np.unique(dataset.targets, return_counts=True)
+        class_weight = 1/count
+    sample_weights = [class_weight[label] for _, (_, label) in enumerate(dataset)]
+    sampler = WeightedRandomSampler(sample_weights, num_samples=n, replacement=True)
+    loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, **kwargs)
+    return loader
+
+def validate(model, val_loader, device, val_iter=1, progress=False, return_all=False):
+    model.to(device)
+    model.eval()
+    nll = nn.NLLLoss()
+
+    def single_val():
+        val_loss = 0.0
+        val_correct = 0
+        targets = []
+        outputs = []
+        for _, data in enumerate(val_loader):
+            # send the input to the device
+            (x, y) = data
+            # y = one_hot(y, num_classes)
+            (x, y) = (x.to(device), y.to(device))
+            pred = model(x)
+            loss = nll(pred, y)
+            val_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
+            val_loss += loss.item()
+            targets.append(y.cpu())
+            outputs.append(pred.argmax(1).cpu())
+        outputs = np.concatenate(outputs)
+        targets = np.concatenate(targets)
+        f1 = f1_score(outputs, targets, average='binary')
+        return val_loss, val_correct/len(val_loader.dataset), f1
+    
+    all_loss = []; all_acc = []; all_f1 = []
+    # if not bayes:
+    #     progress = False
+    #     val_iter = 1
+    if progress:
+        enumerator = tqdm.tqdm(range(int(val_iter)))
+    else:
+        enumerator = range(int(val_iter))
+    for _ in enumerator:
+        val_loss, val_acc, val_f1 = single_val()
+        # print(f"{val_loss}, {val_acc}, {val_f1}")
+        all_loss += [val_loss]; all_acc += [val_acc]; all_f1 += [val_f1]
+    val_loss=np.mean(all_loss); val_acc=np.mean(all_acc); val_f1=np.mean(all_f1)
+    if return_all:
+        return all_loss, all_acc, all_f1
+    return val_loss, val_acc, val_f1
+
+def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loader, \
+    num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
+    kl_portion=0.1, val_iter=1):
+    min_val_loss = np.inf
+    best_acc = 0
+    best_f1 = 0
+    if (best_path is not None) and (os.path.exists(best_path)):
+        print(f"[INFO] Loading best model stored at {best_path}")
+        if inplace:
+            model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True)
+            model.to(device)
+            min_val_loss, best_acc, best_f1 = validate(model, val_loader, device, val_iter=val_iter)
+        else: 
+            best_model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True)
+            best_model.to(device)
+            min_val_loss, best_acc, best_f1 = validate(best_model, val_loader, device, val_iter=val_iter)
+        print(f"Stored validation loss: {min_val_loss:.6f}, accuracy: {best_acc:.4f}, f1: {best_f1:.4f}")
+    else:
+        print(f"[INFO] no saved model at location {best_path}, set current best validation loss to infinity")
+
+    verbose = int(verbose)
+    model.to(device)
+    opt = optimizer(model.parameters(), lr=init_lr)
+    print("[INFO] training the network...")
+    
+    startTime = time.time()
+    
+    for e in range(0, epochs):
+        print("")
+        print(f"[PROGRESS] EPOCH {e+1}")
+        model.train()
+        # loss and # correct of each verbose kernel
+        train_loss = 0.0
+        train_correct = 0
+
+        # loop over the training set
+        for i, data in enumerate(train_loader):
+            kernel_loss = 0.0
+            kernel_correct = 0
+            # send the input to the device
+            (x, y) = data
+            (x, y) = (x.to(device), y.to(device))
+            # perform a forward pass and calculate the training loss
+            pred = model(x)
+            loss = loss_fcn_train(bayes=bayes, model=model, pred=pred, y=y, num_classes=num_classes, kl_portion=kl_portion)
+            # zero out the gradients, perform the backpropagation step,
+            # and update the weights
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            # add the loss to the total training loss so far and
+            # calculate the number of correct predictions
+            kernel_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
+            kernel_loss += loss.item()
+            train_loss += kernel_loss
+            train_correct += kernel_correct
+            if (verbose > 10) and (i % verbose == (verbose-1)):    
+                # print every #verbose mini-batches
+                # wont print if verbose less than 10
+                print(f'[{e + 1}, {i + 1:5d}]; loss: {kernel_loss / verbose:.4f}; acc: {kernel_correct/(verbose*len(y)):.4f}')
+        if val_loader is not None:
+            val_loss, val_acc, val_f1 = validate(model, val_loader, device, val_iter=val_iter)
+            print(f'avg_train_loss: {train_loss/len(train_loader.dataset):.4f}, train_acc: {train_correct/len(train_loader.dataset):.4f}, avg_val_loss: {val_loss/len(val_loader.dataset):.4f}, val_acc: {val_acc:.4f}, val_f1: {val_f1:.4f}')
+            if min_val_loss > val_loss:
+                print(f'Total Validation Loss Decreased({min_val_loss:.6f}--->{val_loss:.6f}); Saving The Model')
+                min_val_loss = val_loss
+                best_acc = val_acc
+                best_f1 = val_f1
+                if best_path is not None:
+                    save_net(model, best_path)
+    
+    print("")
+    print("[INFO] Finished training")
+    # print(f"total training loss: {total_loss}; overall training accuracy: {total_correct/(len(train_loader.dataset)*epochs):.4f}")
+    endTime = time.time()
+    print(f"[INFO] total time taken to train the model: {endTime - startTime:.2f}s")
+
+    if output:
+        return min_val_loss, best_acc, best_f1
+
+#### selecting the best hyper parameter
+
+from skopt import gp_minimize, dump, load
+from skopt.space import Real, Integer, Categorical
+from skopt.utils import use_named_args
+import functools
+# import multiprocessing 
+import torch.multiprocessing as mp
+import sys
+from torch.optim import Adam, SGD, RMSprop, Adagrad
+import io
+from contextlib import redirect_stdout
+from skopt.plots import plot_convergence
+
+
+def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4, 
+                random_state = 79, param_folder=None, num_workers=2, plot=False, x0=None):
+    _, count = np.unique(dataset.targets, return_counts=True)
+    class_weight = 1/count 
+    print(f"Set sample weights: {class_weight}")
+    startTime = time.time()
+    i_iter = 0
+    val_iter = 5
+    if not bayesian:
+        val_iter = 1
+
+    n_train = int(len(dataset) * train_portion)
+    n_val = len(dataset) - n_train
+    epochs = 6
+    num_classes = 2
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    space = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
+            Integer(1, 32, name="batch"),
+            Real(10**-10, 10**-1, "log-uniform", name="lr"),
+            Real(0, 1, "uniform", name="kl_portion")]
+
+    @use_named_args(space)
+    def objective(**params):
+        nonlocal i_iter
+        i_iter += 1
+        startTime_kernel = time.time()
+        opt, batch, lr, kl_portion = params["opt"], int(params["batch"]), params["lr"], params["kl_portion"]
+        print("")
+        print(f"[INFO] Combination: {i_iter}/{iterations}")
+        print(f"opt: {opt.__name__}, batch size: {batch}, lr: {lr:.4f}, kl_portion: {kl_portion:.4f}")
+
+        all_loss = []
+        all_acc = []
+        all_f1 = []
+        for i in range(folds):
+            model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True)
+            train_set, val_set = random_split(dataset, [n_train, n_val])
+            train_loader = get_loader(train_set, batch_size=batch, class_weight=class_weight, num_workers=num_workers)
+            # val_loader = get_loader(val_set, batch_size=1, class_weight=[1,1], shuffle=True, num_workers=num_workers)
+            # train_loader = DataLoader(train_set, batch_size=batch, shuffle=True, num_workers=num_workers)
+            val_loader = DataLoader(val_set, batch_size=1, shuffle=True, num_workers=num_workers)
+            with redirect_stdout(io.StringIO()):
+                best_loss, best_acc, best_f1 = train(bayes=bayesian, model=model, device=device, 
+                                init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader, 
+                                num_classes=num_classes, val_loader=val_loader, best_path=None, 
+                                inplace=True, output=True, kl_portion=kl_portion, val_iter=val_iter)
+            print(f"[PROGRESS] Fold {i+1}, val_loss: {best_loss:.4f}, val_acc: {best_acc:.4f}, val_f1: {best_f1:.4f}")
+            all_loss += [best_loss]
+            all_acc += [best_acc]
+            all_f1 += [best_f1]
+            del model
+        mean_loss = np.mean(all_loss)
+        mean_acc = np.mean(all_acc)
+        mean_f1 = np.mean(all_f1)
+        endTime_kernel = time.time()
+        print(f"mean_loss: {mean_loss:.4f}, mean_acc:{mean_acc:.4f}, mean_f1: {mean_f1:.4f}")
+        print(f"[INFO] time taken: {endTime_kernel - startTime_kernel:.2f}s")
+        print("")
+        return -mean_f1
+
+    gp = gp_minimize(objective, space, n_calls=iterations, random_state=random_state, x0=x0)
+    with open(os.path.join(param_folder, f"param_{bayesian}.txt"), 'w') as f:
+        f.write(f"Optimizer: {gp.x[0].__name__}\n")
+        f.write(f"Batch size: {gp.x[1]}\n")
+        f.write(f"Learning rate: {gp.x[2]}\n")
+        f.write(f"KL Loss portion: {gp.x[3]}\n")
+        f.close()
+
+    endTime = time.time()
+    print(f"[INFO] total time taken to select the parameter: {endTime - startTime:.2f}s")
+
+    if plot:
+        plot_convergence(gp)
+
+    dump(gp, os.path.join(param_folder, f"gp_{bayesian}.pkl"), store_objective=False)
+    # load with: load('result.pkl')
+    del gp
+
+
+import cv2 as cv
+from PIL import Image
+
+class CLAHE(object):
+    def __init__(self, use=True, clipLimit=3.0, tileGridSize=(8,8)):
+        self.clipLimit = clipLimit
+        self.tileGridSize = tileGridSize
+        self.use = use
+        self.clahe = cv.createCLAHE(clipLimit=clipLimit, tileGridSize=tileGridSize)
+
+    def __call__(self, img):
+        """
+        :param img: PIL): Image 
+        :return: clahe image
+        """
+        img = np.asarray(img)
+        gray = cv.cvtColor(img, cv.COLOR_BGR2GRAY)
+        if self.use:
+            gray = self.clahe.apply(gray)
+        out = np.zeros_like(img)
+        out[:,:,0] = gray
+        out[:,:,1] = gray
+        out[:,:,2] = gray
+        return Image.fromarray(out)
+
+
+
+if __name__ == "__main__":
+    # with redirect_stdout(io.StringIO()):
+    #     print("something")
+    # print("something else")
+
+    img = cv.imread('person1952_bacteria_4883.jpeg')
+    img = Image.fromarray(img)
+    test = CLAHE()
+    # test(img)
+
+
