@@ -15,7 +15,7 @@ wd = "/content/drive/My Drive/Capstone/"
 # Commented out IPython magic to ensure Python compatibility.
 # # downloading data from kaggle
 # %%capture
-# ! pip install kaggle torchbnn torchhk opencv-python scikit-optimize
+# ! pip install kaggle torchbnn torchhk opencv-python "scikit-optimize>=0.10.2" torchinfo
 # # ! mkdir ~/.kaggle
 # # ! echo '{"username":"oostrike","key":"f18c6e366db7def0c4f0fbb0d8841538"}' > ~/.kaggle/kaggle.json
 # # ! chmod 600 ~/.kaggle/kaggle.json
@@ -27,8 +27,7 @@ drive.mount("/content/drive", force_remount=True)
 
 # reloading modules
 import importlib
-# import drive.MyDrive.Capstone.resnet_torch as resnet_torch
-import drive.MyDrive.Capstone.model_fcns as fcns
+import model_fcns as fcns
 
 # importlib.reload(resnet_torch)
 importlib.reload(fcns)
@@ -46,14 +45,14 @@ import torchbnn as bnn
 import matplotlib.pyplot as plt
 
 from torch import autograd
-from torchsummary import summary
+from torchinfo import summary  # torchsummary is unmaintained; torchinfo replaces it
 from torchvision import transforms, datasets
 from torch.utils.data import WeightedRandomSampler,DataLoader, random_split
-from torchvision.transforms.autoaugment import InterpolationMode
+from torchvision.transforms import InterpolationMode
 from torch.nn.functional import one_hot
 from torch.optim import SGD, Adagrad, RMSprop
 
-import drive.MyDrive.Capstone.model_fcns as fcns
+import model_fcns as fcns
 
 warnings.filterwarnings('ignore')
 DATA_ROOT = os.path.join(wd, "chest_xray_modified_2")

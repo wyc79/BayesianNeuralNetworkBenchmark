@@ -9,7 +9,7 @@ Original file is located at
 
 # Commented out IPython magic to ensure Python compatibility.
 # %%capture
-# ! pip install kaggle torchbnn torchhk opencv-python scikit-optimize
+# ! pip install kaggle torchbnn torchhk opencv-python "scikit-optimize>=0.10.2" torchinfo
 
 from google.colab import drive
 drive.mount('/content/drive')
@@ -20,8 +20,7 @@ drive.mount("/content/drive", force_remount=True)
 
 # reloading modules
 import importlib
-# import drive.MyDrive.Capstone.resnet_torch as resnet_torch
-import drive.MyDrive.Capstone.model_fcns as fcns
+import model_fcns as fcns
 
 # importlib.reload(resnet_torch)
 importlib.reload(fcns)
@@ -39,14 +38,14 @@ import torchbnn as bnn
 import matplotlib.pyplot as plt
 
 from torch import autograd
-from torchsummary import summary
+from torchinfo import summary  # torchsummary is unmaintained; torchinfo replaces it
 from torchvision import transforms, datasets
 from torch.utils.data import DataLoader, random_split
-from torchvision.transforms.autoaugment import InterpolationMode
+from torchvision.transforms import InterpolationMode
 from torch.nn.functional import one_hot
 from torch.optim import SGD, Adagrad, RMSprop
 
-import drive.MyDrive.Capstone.model_fcns as fcns
+import model_fcns as fcns
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 NUM_CLASSES = 2
@@ -168,7 +167,7 @@ with open(os.path.join(wd, "test_res_balanced.txt"),"w") as f:
 
 # downloading data from kaggle
 # %%capture
-# ! pip install kaggle torchbnn torchhk opencv-python scikit-optimize
+# ! pip install kaggle torchbnn torchhk opencv-python "scikit-optimize>=0.10.2" torchinfo
 # ! mkdir ~/.kaggle
 # ! echo '{"username":"oostrike","key":"f18c6e366db7def0c4f0fbb0d8841538"}' > ~/.kaggle/kaggle.json
 # ! chmod 600 ~/.kaggle/kaggle.json
@@ -216,4 +215,4 @@ fcns.train(
     bayes=baye, model=model, device=DEVICE, init_lr=0.005, epochs=20, verbose=100,
     optimizer=SGD, train_loader=train_loader, num_classes=NUM_CLASSES,
     val_loader=val_loader, best_path=None,
-    inplace=True, output=True, kl_portion=0.4, val_iter=1, aux=0.1)
+    inplace=True, output=True, kl_portion=0.4, val_iter=1)  # removed aux=0.1 (train() has no such arg)

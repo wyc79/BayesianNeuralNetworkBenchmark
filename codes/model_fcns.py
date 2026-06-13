@@ -1,6 +1,4 @@
-from imp import load_module
 import os
-from xmlrpc.client import Boolean
 import torch
 
 import tqdm
@@ -45,7 +43,8 @@ def save_net(net, path):
 
 def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False):
     net, _ = build_net(bayesian=bayesian, weights=weights, num_classes=num_classes, inplace=inplace)
-    net.load_state_dict(torch.load(path))
+    map_location = None if torch.cuda.is_available() else torch.device("cpu")
+    net.load_state_dict(torch.load(path, map_location=map_location, weights_only=True))
     return net
 
 def to_bnn(net, inplace=False):
