@@ -1,4 +1,5 @@
 import os
+import math
 import torch
 
 import tqdm
@@ -28,26 +29,27 @@ from sklearn.metrics import f1_score
 #####
 net_structure = resnet50
 
-def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False):
+def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False):
     net = net_structure(weights=weights)
     net.fc = nn.Sequential(nn.Linear(net.fc.in_features, num_classes), nn.LogSoftmax(1))
     if bayesian == 1:
-        net = to_bnn(net, inplace=inplace)
+        net = to_bnn(net, inplace=inplace, pretrained_prior=pretrained_prior)
     elif bayesian == 2:
-        net = to_bnn_partial(net, inplace=inplace)
+        net = to_bnn_partial(net, inplace=inplace, pretrained_prior=pretrained_prior)
     return net, weights
 
 def save_net(net, path):
     torch.save(net.state_dict(), path)
     print(f"Model saved to {path}")
 
-def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False):
-    net, _ = build_net(bayesian=bayesian, weights=weights, num_classes=num_classes, inplace=inplace)
+def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False):
+    net, _ = build_net(bayesian=bayesian, weights=weights, num_classes=num_classes,
+                       inplace=inplace, pretrained_prior=pretrained_prior)
     map_location = None if torch.cuda.is_available() else torch.device("cpu")
     net.load_state_dict(torch.load(path, map_location=map_location, weights_only=True))
     return net
 
-def to_bnn(net, inplace=False):
+def to_bnn(net, inplace=False, pretrained_prior=False):
     net = transform_model(net, nn.Conv2d, bnn.BayesConv2d, inplace=inplace,
                 args={"prior_mu":0, "prior_sigma":0.1, "in_channels" : ".in_channels",
                       "out_channels" : ".out_channels", "kernel_size" : ".kernel_size",
@@ -65,15 +67,93 @@ def to_bnn(net, inplace=False):
                   "track_running_stats": ".track_running_stats"
                 },
             attrs={"weight_mu" : ".weight"})
+    if pretrained_prior:
+        net = set_pretrained_prior(net)
     return net
 
-def to_bnn_partial(net, inplace=False):
+def to_bnn_partial(net, inplace=False, pretrained_prior=False):
     net = transform_model(net, nn.Linear, bnn.BayesLinear, inplace=inplace,
             args={"prior_mu":0, "prior_sigma":0.1, "in_features" : ".in_features",
                   "out_features" : ".out_features", "bias":".bias"
-                 }, 
+                 },
             attrs={"weight_mu" : ".weight"})
+    if pretrained_prior:
+        net = set_pretrained_prior(net)
     return net
+
+
+def set_pretrained_prior(net):
+    """Use each Bayesian layer's pretrained weights as the prior mean.
+
+    After to_bnn / to_bnn_partial, weight_mu already holds the pretrained
+    weights (copied via attrs={"weight_mu": ".weight"}). This captures a fixed,
+    detached copy of those values and registers them as buffers so that:
+      * .to(device)/.cuda() move the prior with the model (torchbnn's scalar
+        prior_mu is a plain attribute and would NOT move), and
+      * the prior does not drift / share storage with the trainable weight_mu.
+
+    The per-parameter means live in `weight_prior_mu` / `bias_prior_mu` (the
+    weight and bias have different shapes, so they need separate priors -- this
+    is why torchbnn's single shared scalar prior_mu cannot be reused here).
+    prior_sigma stays the scalar set at construction (via m.prior_log_sigma).
+
+    Buffers are persistent, so they are saved in state_dict. Reload with
+    pretrained_prior=True (build_net/load_net) so the keys exist before
+    load_state_dict overwrites them with the original saved prior.
+    """
+    bayes_types = (bnn.BayesConv2d, bnn.BayesLinear, bnn.BayesBatchNorm2d)
+    for m in net.modules():
+        if isinstance(m, bayes_types):
+            m.register_buffer("weight_prior_mu", m.weight_mu.detach().clone())
+            if getattr(m, "bias_mu", None) is not None:
+                m.register_buffer("bias_prior_mu", m.bias_mu.detach().clone())
+    return net
+
+
+def _has_pretrained_prior(net):
+    return any(hasattr(m, "weight_prior_mu") for m in net.modules())
+
+
+def kl_to_pretrained(net, reduction="mean", last_layer_only=False):
+    """KL(posterior || prior) using pretrained weights as the prior mean.
+
+    Mirrors torchbnn's BKLLoss but reads the per-parameter prior means stored as
+    buffers by set_pretrained_prior(). Unlike torchbnn, the weight and bias use
+    their own prior tensors, so tensor-valued priors work for layers whose
+    weight and bias shapes differ (e.g. the final nn.Linear).
+
+    Note: last_layer_only here returns the last Bayesian layer's weight+bias KL
+    (torchbnn returns only the last computed term, i.e. the bias alone).
+    """
+    def _kl(mu, log_sigma, prior_mu, prior_log_sigma):
+        return (prior_log_sigma - log_sigma
+                + (torch.exp(log_sigma) ** 2 + (mu - prior_mu) ** 2)
+                  / (2 * math.exp(prior_log_sigma) ** 2) - 0.5).sum()
+
+    kl_sum = 0.0
+    n = 0
+    last = None
+    for m in net.modules():
+        if hasattr(m, "weight_prior_mu"):
+            k = _kl(m.weight_mu, m.weight_log_sigma, m.weight_prior_mu, m.prior_log_sigma)
+            kl_sum = kl_sum + k
+            n += m.weight_mu.numel()
+            last = k
+            if hasattr(m, "bias_prior_mu"):
+                kb = _kl(m.bias_mu, m.bias_log_sigma, m.bias_prior_mu, m.prior_log_sigma)
+                kl_sum = kl_sum + kb
+                n += m.bias_mu.numel()
+                last = last + kb
+
+    if last is None:
+        return torch.zeros(1, device=next(net.parameters()).device)
+    if last_layer_only:
+        return last
+    if reduction == "mean":
+        return kl_sum / n
+    elif reduction == "sum":
+        return kl_sum
+    raise ValueError(f"Unknown reduction: {reduction}")
 
 
 def param_summary(model, reqs = ["weight", "bn"], output = False):
@@ -106,7 +186,11 @@ def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
     bkl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=True)
     nnkl = nn.KLDivLoss(reduction = "batchmean", log_target=True)
     if bayes:
-        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * bkl(model)
+        if _has_pretrained_prior(model):
+            kl = kl_to_pretrained(model, last_layer_only=True)
+        else:
+            kl = bkl(model)
+        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * kl
     else:
         y_hot = one_hot(y, num_classes)
         # loss = nll(pred, y)
@@ -172,14 +256,15 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     min_val_loss = np.inf
     best_acc = 0
     best_f1 = 0
+    pretrained_prior = _has_pretrained_prior(model)
     if (best_path is not None) and (os.path.exists(best_path)):
         print(f"[INFO] Loading best model stored at {best_path}")
         if inplace:
-            model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True)
+            model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior)
             model.to(device)
             min_val_loss, best_acc, best_f1 = validate(model, val_loader, device, val_iter=val_iter)
-        else: 
-            best_model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True)
+        else:
+            best_model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior)
             best_model.to(device)
             min_val_loss, best_acc, best_f1 = validate(best_model, val_loader, device, val_iter=val_iter)
         print(f"Stored validation loss: {min_val_loss:.6f}, accuracy: {best_acc:.4f}, f1: {best_f1:.4f}")
@@ -261,8 +346,9 @@ from contextlib import redirect_stdout
 from skopt.plots import plot_convergence
 
 
-def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4, 
-                random_state = 79, param_folder=None, num_workers=2, plot=False, x0=None):
+def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4,
+                random_state = 79, param_folder=None, num_workers=2, plot=False, x0=None,
+                pretrained_prior=False):
     _, count = np.unique(dataset.targets, return_counts=True)
     class_weight = 1/count 
     print(f"Set sample weights: {class_weight}")
@@ -297,7 +383,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
         all_acc = []
         all_f1 = []
         for i in range(folds):
-            model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True)
+            model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior)
             train_set, val_set = random_split(dataset, [n_train, n_val])
             train_loader = get_loader(train_set, batch_size=batch, class_weight=class_weight, num_workers=num_workers)
             # val_loader = get_loader(val_set, batch_size=1, class_weight=[1,1], shuffle=True, num_workers=num_workers)
