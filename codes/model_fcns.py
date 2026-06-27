@@ -18,6 +18,9 @@ from torchvision.models import resnet50, ResNet50_Weights, inception_v3
 from torch.nn.functional import one_hot
 from sklearn.metrics import f1_score
 
+# Fixed input sizes per run -> let cuDNN autotune the fastest conv kernels.
+torch.backends.cudnn.benchmark = True
+
 # __all__ = ["train", "param_summary", "validate", "build_net", "save_net", "load_net", "select_hyper"]
 
 ######
@@ -184,7 +187,7 @@ def param_summary(model, reqs = ["weight", "bn"], output = False):
 def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
     nll = nn.NLLLoss()
     bkl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=True)
-    nnkl = nn.KLDivLoss(reduction = "batchmean", log_target=True)
+    nnkl = nn.KLDivLoss(reduction = "batchmean", log_target=False)
     if bayes:
         if _has_pretrained_prior(model):
             kl = kl_to_pretrained(model, last_layer_only=True)
@@ -192,42 +195,57 @@ def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
             kl = bkl(model)
         loss = (1 - kl_portion) * nll(pred, y) + kl_portion * kl
     else:
-        y_hot = one_hot(y, num_classes)
+        y_hot = one_hot(y, num_classes).float()
         # loss = nll(pred, y)
-        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * nnkl(pred.long(), y_hot)
+        # KLDivLoss expects log-probabilities as input (pred is already log-softmax)
+        # and probabilities as target (one-hot); log_target=False to match.
+        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * nnkl(pred, y_hot)
     return loss
 
 def get_loader(dataset, batch_size, class_weight=None, **kwargs):
     n = len(dataset)
+    # Read labels directly instead of iterating the dataset, which would run the
+    # full (expensive) transform pipeline on every image just to get the label.
+    if hasattr(dataset, "indices"):              # Subset from random_split
+        targets = np.asarray(dataset.dataset.targets)[dataset.indices]
+    else:                                        # ImageFolder / dataset with .targets
+        targets = np.asarray(dataset.targets)
     if class_weight is None:
-        _, count = np.unique(dataset.targets, return_counts=True)
+        _, count = np.unique(targets, return_counts=True)
         class_weight = 1/count
-    sample_weights = [class_weight[label] for _, (_, label) in enumerate(dataset)]
+    sample_weights = np.asarray(class_weight)[targets]
     sampler = WeightedRandomSampler(sample_weights, num_samples=n, replacement=True)
+    kwargs.setdefault("pin_memory", torch.cuda.is_available())
     loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, **kwargs)
     return loader
 
 def validate(model, val_loader, device, val_iter=1, progress=False, return_all=False):
     model.to(device)
     model.eval()
-    nll = nn.NLLLoss()
+    # reduction="sum" makes val_loss invariant to batch size (sum of per-sample
+    # NLL), matching the old batch_size=1 magnitude.
+    nll = nn.NLLLoss(reduction="sum")
+    amp_device = "cuda" if "cuda" in str(device) else "cpu"
+    use_amp = amp_device == "cuda"
 
     def single_val():
         val_loss = 0.0
         val_correct = 0
         targets = []
         outputs = []
-        for _, data in enumerate(val_loader):
-            # send the input to the device
-            (x, y) = data
-            # y = one_hot(y, num_classes)
-            (x, y) = (x.to(device), y.to(device))
-            pred = model(x)
-            loss = nll(pred, y)
-            val_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
-            val_loss += loss.item()
-            targets.append(y.cpu())
-            outputs.append(pred.argmax(1).cpu())
+        with torch.no_grad():
+            for _, data in enumerate(val_loader):
+                # send the input to the device
+                (x, y) = data
+                # y = one_hot(y, num_classes)
+                (x, y) = (x.to(device), y.to(device))
+                with torch.autocast(device_type=amp_device, enabled=use_amp):
+                    pred = model(x)
+                    loss = nll(pred, y)
+                val_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
+                val_loss += loss.item()
+                targets.append(y.cpu())
+                outputs.append(pred.argmax(1).cpu())
         outputs = np.concatenate(outputs)
         targets = np.concatenate(targets)
         f1 = f1_score(outputs, targets, average='binary')
@@ -274,6 +292,9 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     verbose = int(verbose)
     model.to(device)
     opt = optimizer(model.parameters(), lr=init_lr)
+    amp_device = "cuda" if "cuda" in str(device) else "cpu"
+    use_amp = amp_device == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     print("[INFO] training the network...")
     
     startTime = time.time()
@@ -294,13 +315,14 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
             (x, y) = data
             (x, y) = (x.to(device), y.to(device))
             # perform a forward pass and calculate the training loss
-            pred = model(x)
-            loss = loss_fcn_train(bayes=bayes, model=model, pred=pred, y=y, num_classes=num_classes, kl_portion=kl_portion)
-            # zero out the gradients, perform the backpropagation step,
-            # and update the weights
             opt.zero_grad()
-            loss.backward()
-            opt.step()
+            with torch.autocast(device_type=amp_device, enabled=use_amp):
+                pred = model(x)
+                loss = loss_fcn_train(bayes=bayes, model=model, pred=pred, y=y, num_classes=num_classes, kl_portion=kl_portion)
+            # backpropagation + weight update (AMP-scaled when on CUDA)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
             # add the loss to the total training loss so far and
             # calculate the number of correct predictions
             kernel_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
@@ -388,7 +410,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
             train_loader = get_loader(train_set, batch_size=batch, class_weight=class_weight, num_workers=num_workers)
             # val_loader = get_loader(val_set, batch_size=1, class_weight=[1,1], shuffle=True, num_workers=num_workers)
             # train_loader = DataLoader(train_set, batch_size=batch, shuffle=True, num_workers=num_workers)
-            val_loader = DataLoader(val_set, batch_size=1, shuffle=True, num_workers=num_workers)
+            val_loader = DataLoader(val_set, batch_size=64, shuffle=True, num_workers=num_workers, pin_memory=torch.cuda.is_available())
             with redirect_stdout(io.StringIO()):
                 best_loss, best_acc, best_f1 = train(bayes=bayesian, model=model, device=device, 
                                 init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader, 

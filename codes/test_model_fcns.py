@@ -1,7 +1,7 @@
 """
-Smoke test for model_fcns.py — run in the `bayesian` conda env (or Colab).
+Smoke test for model_fcns.py — run in the `torch` conda env (or Colab).
 
-    conda activate bayesian
+    conda activate torch
     python test_model_fcns.py
 
 Uses tiny synthetic data on CPU and `weights=None` so it needs no internet
