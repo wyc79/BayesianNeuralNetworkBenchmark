@@ -529,7 +529,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
 
     n_train = int(len(dataset) * train_portion)
     n_val = len(dataset) - n_train
-    epochs = 12
+    epochs = 20
     num_classes = 2
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
