@@ -34,7 +34,7 @@ torch.backends.cudnn.benchmark = True
 # if bayesian or bayes = 3: Conv2d + Linear; BatchNorm deterministic
 # if bayesian or bayes = 4: fully Bayesian (Conv2d + Linear + BatchNorm)
 #####
-net_structure = resnet50
+net_structure = resnet50  # backbone
 
 def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False,
               prior_sigma="empirical", bn_prior_sigma=1.0):
@@ -345,9 +345,12 @@ def get_loader(dataset, batch_size, class_weight=None, **kwargs):
     sampler = WeightedRandomSampler(sample_weights, num_samples=n, replacement=True)
     kwargs.setdefault("pin_memory", torch.cuda.is_available())
     # Keep workers alive across epochs (train loops many epochs over this loader);
-    # only valid when num_workers > 0, else DataLoader raises.
+    # only valid when num_workers > 0, else DataLoader raises. prefetch_factor lets
+    # each worker stage batches ahead so the GPU isn't starved by the CPU-side
+    # transform pipeline (CLAHE/augmentations).
     if kwargs.get("num_workers", 0) > 0:
         kwargs.setdefault("persistent_workers", True)
+        kwargs.setdefault("prefetch_factor", 4)
     loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, **kwargs)
     return loader
 
@@ -768,11 +771,13 @@ from skopt.plots import plot_convergence
 
 
 def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4,
-                random_state = 79, param_folder=None, num_workers=2, plot=False, x0=None,
+                random_state = 79, param_folder=None, num_workers=12, plot=False, x0=None,
                 pretrained_prior=False, prior_sigma="empirical", bn_prior_sigma=1.0):
     # NOTE: x0 format changed -- the search space's 2nd dimension is now the
-    # batch-size EXPONENT (batch = 2**exp, valid 0..7), not the raw batch size.
-    # Any x0 saved before this change must be converted (e.g. batch 16 -> 4).
+    # batch-size EXPONENT (batch = 2**exp, valid 3..8 -> batch 8..256), not the raw
+    # batch size. Any x0 saved before this change must be converted (e.g. batch 16
+    # -> 4). The lower bound is 3 (batch 8): tiny batches leave the GPU idle and
+    # slow down every fold, so they are excluded from the search.
     _, count = np.unique(dataset.targets, return_counts=True)
     class_weight = 1/count 
     print(f"Set sample weights: {class_weight}")
@@ -789,10 +794,10 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Optimize the batch-size exponent so candidates are restricted to powers of
-    # two (batch = 2**batch_exp -> 1,2,...,128) while keeping the dimension
+    # two (batch = 2**batch_exp -> 8,16,...,256) while keeping the dimension
     # ordinal, which the GP surrogate can exploit (unlike a one-hot Categorical).
     space = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
-            Integer(0, 7, name="batch_exp"),
+            Integer(3, 8, name="batch_exp"),
             Real(10**-10, 10**-1, "log-uniform", name="lr"),
             Real(0, 1, "uniform", name="kl_portion")]
 
@@ -817,8 +822,10 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
             train_loader = get_loader(train_set, batch_size=batch, class_weight=class_weight, num_workers=num_workers)
             # val_loader = get_loader(val_set, batch_size=1, class_weight=[1,1], shuffle=True, num_workers=num_workers)
             # train_loader = DataLoader(train_set, batch_size=batch, shuffle=True, num_workers=num_workers)
-            val_loader = DataLoader(val_set, batch_size=64, shuffle=True, num_workers=num_workers,
-                                    pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
+            val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
+                                    pin_memory=torch.cuda.is_available(),
+                                    persistent_workers=num_workers > 0,
+                                    **({"prefetch_factor": 4} if num_workers > 0 else {}))
             with redirect_stdout(io.StringIO()):
                 best_loss, best_acc, best_f1 = train(bayes=bayesian, model=model, device=device,
                                 init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader,
@@ -901,13 +908,18 @@ class AddGaussianNoise(object):
         return tensor
 
 
-def make_transforms(clahe=True, size=224, train=True, resize=None):
+def make_transforms(clahe=True, size=224, train=True, resize=None, precomputed_clahe=False):
     """Single source of truth for the CXR transform pipelines (so the notebooks
     don't drift). clahe: apply CLAHE; size: model input (224 ResNet, 299 Inception);
     train: augmented pipeline vs deterministic eval; resize: pre-crop size for eval
-    (defaults 224->232, 299->342)."""
+    (defaults 224->232, 299->342).
+
+    precomputed_clahe: set True when the dataset already points at an
+    ensure_clahe_cache() tree (images are already CLAHE'd / grayscaled on disk), so
+    the expensive per-image CLAHE step is dropped from the live pipeline. The
+    `clahe` flag is then irrelevant (it was baked into the cache)."""
     norm = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
-    pre = [CLAHE(use=clahe, clipLimit=3.0, tileGridSize=(8, 8))]
+    pre = [] if precomputed_clahe else [CLAHE(use=clahe, clipLimit=3.0, tileGridSize=(8, 8))]
     if train:
         return transforms.Compose(pre + [
             transforms.RandomResizedCrop([size, size], scale=(0.85, 1.0), ratio=(0.95, 1.05),
@@ -927,6 +939,84 @@ def make_transforms(clahe=True, size=224, train=True, resize=None):
         transforms.ToTensor(),
         norm,
     ])
+
+
+def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
+                       tile_grid_size=(8, 8), force=False, verbose=True):
+    """Precompute the CLAHE (or grayscale-only) version of an ImageFolder tree
+    ONCE and cache it to disk, so the expensive per-image OpenCV CLAHE op does not
+    rerun every epoch / every run.
+
+    CLAHE is deterministic given its params, so it only ever needs to run once per
+    (dataset split, params). This mirrors `src_root` (an ImageFolder-style dir:
+    <root>/<class>/<img>) into a deterministic subdir of `cache_root` keyed by the
+    CLAHE params, saving each transformed image losslessly as PNG.
+
+    Idempotent / self-detecting: a completion marker (.cache_meta.json) records the
+    params + image count. On a later run a marker that matches the params and the
+    current source image count short-circuits with NO recompute -- so notebooks can
+    call this unconditionally at the top of a run. Pass force=True to rebuild.
+
+    Returns the cached split root to hand to datasets.ImageFolder. Because the
+    cached images are already CLAHE'd/grayscaled, build the dataset transform with
+    make_transforms(..., precomputed_clahe=True) so CLAHE is not applied twice.
+
+    Note: the cache stores BOTH variants separately (use_clahe True vs False) under
+    distinct subdirs, matching a benchmark that compares CLAHE vs original -- call
+    once per variant.
+    """
+    import json
+    tag = (f"{'clahe' if use_clahe else 'gray'}"
+           f"_clip{clip_limit:g}_tile{tile_grid_size[0]}x{tile_grid_size[1]}")
+    split = os.path.basename(os.path.normpath(src_root))
+    cache_dir = os.path.join(cache_root, tag, split)
+    marker = os.path.join(cache_dir, ".cache_meta.json")
+
+    exts = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+    src_imgs = []
+    for cls in sorted(os.listdir(src_root)):
+        cdir = os.path.join(src_root, cls)
+        if not os.path.isdir(cdir):
+            continue
+        for fn in sorted(os.listdir(cdir)):
+            if fn.lower().endswith(exts):
+                src_imgs.append((cls, fn))
+    n_src = len(src_imgs)
+
+    meta = {"use_clahe": bool(use_clahe), "clip_limit": clip_limit,
+            "tile_grid_size": list(tile_grid_size), "n_images": n_src}
+    if (not force) and os.path.exists(marker):
+        try:
+            old = json.load(open(marker))
+            if (old.get("n_images") == n_src
+                    and old.get("use_clahe") == bool(use_clahe)
+                    and old.get("clip_limit") == clip_limit
+                    and list(old.get("tile_grid_size", [])) == list(tile_grid_size)):
+                if verbose:
+                    print(f"[CLAHE cache] hit ({n_src} imgs) -> {cache_dir}")
+                return cache_dir
+        except Exception:
+            pass  # corrupt/partial marker -> rebuild below
+
+    if verbose:
+        print(f"[CLAHE cache] building {n_src} imgs (use_clahe={use_clahe}) -> {cache_dir}")
+    clahe = CLAHE(use=use_clahe, clipLimit=clip_limit, tileGridSize=tile_grid_size)
+    t0 = time.time()
+    for k, (cls, fn) in enumerate(src_imgs):
+        out_cls = os.path.join(cache_dir, cls)
+        os.makedirs(out_cls, exist_ok=True)
+        out_path = os.path.join(out_cls, os.path.splitext(fn)[0] + ".png")
+        if (not force) and os.path.exists(out_path):
+            continue  # resume a partial build
+        img = Image.open(os.path.join(src_root, cls, fn)).convert("RGB")
+        clahe(img).save(out_path)
+        if verbose and (k + 1) % 500 == 0:
+            print(f"  {k + 1}/{n_src} ...")
+    with open(marker, "w") as f:
+        json.dump(meta, f)
+    if verbose:
+        print(f"[CLAHE cache] done in {time.time() - t0:.1f}s -> {cache_dir}")
+    return cache_dir
 
 
 if __name__ == "__main__":
