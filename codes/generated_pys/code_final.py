@@ -77,14 +77,18 @@ for comb in itertools.product([0, 1, 2], [False, True]):
 
   train_transform = transforms.Compose([
         fcns.CLAHE(use=cla, clipLimit=3.0, tileGridSize=(8,8)),
-        transforms.Resize([232,232], interpolation=InterpolationMode.BILINEAR),
-        transforms.CenterCrop([224,224]),
+        # geometric (PIL, before ToTensor); conservative for standardized CXR anatomy
+        transforms.RandomResizedCrop([224, 224], scale=(0.85, 1.0), ratio=(0.95, 1.05),
+                                     interpolation=InterpolationMode.BILINEAR),
+        transforms.RandomAffine(degrees=(-15, 15), translate=(0.1, 0.1)),
+        # photometric: exposure/penetration variation -- the most realistic CXR aug
+        transforms.ColorJitter(brightness=0.2, contrast=0.2),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406],
                              std=[0.229, 0.224, 0.225]),
-        transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 1.0)),
-        transforms.RandomPerspective(distortion_scale=0.3, p=0.5),
-        transforms.RandomAffine(degrees=(-30, 30), translate=(0.25, 0.25)),
+        # light tensor-space regularizers
+        transforms.RandomApply([transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 0.5))], p=0.25),
+        fcns.AddGaussianNoise(std=0.03, p=0.3),
     ])
 
   test_transform = transforms.Compose([
@@ -178,14 +182,18 @@ with open(os.path.join(wd, "test_res_balanced.txt"),"w") as f:
 baye = 0; cla=True
 train_transform = transforms.Compose([
         fcns.CLAHE(use=cla, clipLimit=3.0, tileGridSize=(8,8)),
-        transforms.Resize([342,342], interpolation=InterpolationMode.BILINEAR),
-        transforms.CenterCrop([299,299]),
+        # geometric (PIL, before ToTensor); conservative for standardized CXR anatomy
+        transforms.RandomResizedCrop([299, 299], scale=(0.85, 1.0), ratio=(0.95, 1.05),
+                                     interpolation=InterpolationMode.BILINEAR),
+        transforms.RandomAffine(degrees=(-15, 15), translate=(0.1, 0.1)),
+        # photometric: exposure/penetration variation -- the most realistic CXR aug
+        transforms.ColorJitter(brightness=0.2, contrast=0.2),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406],
                              std=[0.229, 0.224, 0.225]),
-        transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 1.0)),
-        transforms.RandomPerspective(distortion_scale=0.3, p=0.5),
-        transforms.RandomAffine(degrees=(-30, 30), translate=(0.25, 0.25)),
+        # light tensor-space regularizers
+        transforms.RandomApply([transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 0.5))], p=0.25),
+        fcns.AddGaussianNoise(std=0.03, p=0.3),
     ])
 
 test_transform = transforms.Compose([

@@ -629,6 +629,23 @@ class CLAHE(object):
         return Image.fromarray(out)
 
 
+class AddGaussianNoise(object):
+    """Add zero-mean Gaussian noise to a tensor image (use AFTER Normalize).
+
+    std is in normalized units; p gates how often it is applied. Mimics detector/
+    quantum noise. Module-level class (not a lambda) so DataLoader workers can
+    pickle it.
+    """
+    def __init__(self, std=0.03, p=0.3):
+        self.std = std
+        self.p = p
+
+    def __call__(self, tensor):
+        if torch.rand(1).item() < self.p:
+            return tensor + torch.randn_like(tensor) * self.std
+        return tensor
+
+
 
 if __name__ == "__main__":
     # with redirect_stdout(io.StringIO()):
