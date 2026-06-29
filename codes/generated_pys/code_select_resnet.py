@@ -59,7 +59,10 @@ DATA_ROOT = os.path.join(wd, "chest_xray_modified_2")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 NUM_CLASSES = 2
-NUM_WORKERS = 5
+# One OpenCV thread per process: each DataLoader worker calls cv2 (CLAHE), so
+# multi-threaded cv2 would oversubscribe the CPUs once num_workers is large.
+cv2.setNumThreads(1)
+NUM_WORKERS = 16   # ~physical core count on g4-standard-48 (48 vCPUs); tune 12-24
 os.cpu_count()
 
 # recreated following
@@ -93,17 +96,21 @@ val_chest = datasets.ImageFolder(root=os.path.join(DATA_ROOT, 'val'),
 test_chest = datasets.ImageFolder(root=os.path.join(DATA_ROOT, 'test'),
                                 transform=test_transform)
 
-fcns.select_hyper(train_chest, train_portion = 0.9, bayesian=2, iterations = 25,
-             folds = 3, random_state = 79, num_workers=NUM_WORKERS,
-             param_folder=os.path.join(wd, 'param'), plot=False)
+# Modes (new numbering, by increasing Bayesian coverage):
+#   0 frequentist | 1 FC-only | 2 conv-only | 3 conv+linear | 4 fully Bayesian
+# All runs: prior anchored to pretrained backbone (head -> N(0, sigma)),
+# per-layer empirical prior std, BN prior std = 1.0. prior_sigma/bn_prior_sigma
+# are the current defaults but passed explicitly for the record.
+PARAM_FOLDER = os.path.join(wd, 'param', 'pretrained_empirical')
+os.makedirs(PARAM_FOLDER, exist_ok=True)
 
-fcns.select_hyper(train_chest, train_portion = 0.9, bayesian=0, iterations = 25,
-             folds = 3, random_state = 79, num_workers=NUM_WORKERS,
-             param_folder=os.path.join(wd, 'param'), plot=False)
-
-fcns.select_hyper(train_chest, train_portion = 0.8, bayesian=1, iterations = 25,
-             folds = 3, random_state = 79, num_workers=NUM_WORKERS,
-             param_folder=os.path.join(wd, 'param'), plot=False)
+for mode in range(5):
+    fcns.select_hyper(
+        train_chest, train_portion=0.9, bayesian=mode, iterations=25,
+        folds=3, random_state=79, num_workers=NUM_WORKERS,
+        param_folder=PARAM_FOLDER, plot=False,
+        pretrained_prior=True, prior_sigma="empirical", bn_prior_sigma=1.0,
+    )
 
 
 
