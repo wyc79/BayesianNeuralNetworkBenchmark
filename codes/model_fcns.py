@@ -809,13 +809,14 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
         opt, lr, kl_portion = params["opt"], params["lr"], params["kl_portion"]
         batch = 2 ** int(params["batch_exp"])
         print("")
-        print(f"[INFO] Combination: {i_iter}/{iterations}")
+        print(f"[INFO] Combination: {i_iter}/{iterations} | mode={bayesian}")
         print(f"opt: {opt.__name__}, batch size: {batch}, lr: {lr:.4f}, kl_portion: {kl_portion:.4f}")
 
         all_loss = []
         all_acc = []
         all_f1 = []
         for i in range(folds):
+            fold_start = time.time()
             model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
                                  prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
             train_set, val_set = random_split(dataset, [n_train, n_val])
@@ -832,7 +833,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
                                 num_classes=num_classes, val_loader=val_loader, best_path=None,
                                 inplace=True, output=True, kl_portion=kl_portion, val_iter=val_iter,
                                 prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
-            print(f"[PROGRESS] Fold {i+1}, val_loss: {best_loss:.4f}, val_acc: {best_acc:.4f}, val_f1: {best_f1:.4f}")
+            print(f"[PROGRESS] Fold {i+1}, val_loss: {best_loss:.4f}, val_acc: {best_acc:.4f}, val_f1: {best_f1:.4f}, time: {time.time()-fold_start:.1f}s")
             all_loss += [best_loss]
             all_acc += [best_acc]
             all_f1 += [best_f1]
@@ -863,6 +864,137 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     dump(gp, os.path.join(param_folder, f"gp_{bayesian}.pkl"), store_objective=False)
     # load with: load('result.pkl')
     del gp
+
+
+# ---------------------------------------------------------------------------
+# Resource-aware parallel hyperparameter search across modes.
+# The BO loop inside one select_hyper is sequential, but the 5 modes are
+# independent and write mode-keyed files (gp_{mode}.pkl), so they can run in
+# parallel. On a single GPU this only helps when each run leaves the GPU idle
+# (data-bound) -- check `nvidia-smi` util first. The scheduler launches a new
+# mode ONLY when the GPU/CPU have spare capacity, so it never piles work onto a
+# saturated box.
+# ---------------------------------------------------------------------------
+def _gpu_free_mib():
+    """(free_MiB, util_percent) for GPU 0 via nvidia-smi, or (None, None). Uses a
+    subprocess (not torch) so the scheduler process never initializes CUDA."""
+    import subprocess
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=memory.free,utilization.gpu",
+             "--format=csv,noheader,nounits"], timeout=10).decode()
+        free, util = out.strip().splitlines()[0].split(",")
+        return int(free), int(util)
+    except Exception:
+        return None, None
+
+
+def _cpu_headroom():
+    """(load_per_core, free_ram_fraction). load_per_core = 1-min loadavg / ncores;
+    free_ram_fraction from /proc/meminfo. Both default to "plenty" if unavailable."""
+    try:
+        load = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except Exception:
+        load = 0.0
+    free_frac = 1.0
+    try:
+        mi = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":")[0], line.split()[1]
+                mi[k] = int(v)
+        avail = mi.get("MemAvailable", mi.get("MemFree", 0))
+        free_frac = avail / mi["MemTotal"]
+    except Exception:
+        pass
+    return load, free_frac
+
+
+def _select_hyper_worker(mode, num_workers, *, data_cache_root, param_folder,
+                         train_portion=0.9, iterations=25, folds=3, random_state=79,
+                         pretrained_prior=True, prior_sigma="empirical",
+                         bn_prior_sigma=1.0, size=224):
+    """Top-level worker for run_modes_parallel: rebuild the dataset from the CLAHE
+    cache and run select_hyper for ONE mode. Must be a module-level function so
+    'spawn' child processes can pickle it by reference -- a closure / notebook-cell
+    function would NOT be importable by the child. The dataset is rebuilt here
+    (from the cache path) rather than pickled across the process boundary."""
+    import cv2 as _cv
+    _cv.setNumThreads(1)                      # one OpenCV thread per worker process
+    from torchvision import datasets
+    tfm = make_transforms(clahe=True, size=size, train=True, precomputed_clahe=True)
+    dataset = datasets.ImageFolder(root=data_cache_root, transform=tfm)
+    select_hyper(dataset, train_portion=train_portion, bayesian=mode,
+                 iterations=iterations, folds=folds, random_state=random_state,
+                 param_folder=param_folder, num_workers=num_workers, plot=False,
+                 pretrained_prior=pretrained_prior, prior_sigma=prior_sigma,
+                 bn_prior_sigma=bn_prior_sigma)
+
+
+def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
+                       min_gpu_free_mib=8000, max_cpu_load=0.85, min_ram_frac=0.15,
+                       poll=10.0, stagger=25.0):
+    """Run `worker(mode, num_workers)` for each mode in its own spawned process,
+    launching a new one only when the GPU and CPU have spare capacity.
+
+    worker        : a module-level callable (e.g. functools.partial of
+                    _select_hyper_worker) taking (mode, num_workers).
+    modes         : iterable of mode ids to run.
+    max_parallel  : hard cap on concurrent processes.
+    num_workers   : DataLoader workers PER process; None -> auto
+                    max(2, cpu_count // max_parallel) so concurrent runs don't
+                    oversubscribe the CPU.
+    min_gpu_free_mib / max_cpu_load / min_ram_frac : gates checked before each
+                    launch. A launch waits until GPU free mem >= min_gpu_free_mib,
+                    1-min load/core <= max_cpu_load, and free RAM frac >= min_ram_frac.
+    poll          : seconds between scheduler checks.
+    stagger       : seconds to wait after a launch before the next launch decision,
+                    so the new job has time to claim memory before it's judged.
+
+    Never stalls: if nothing is running but resources look tight, it launches one
+    job anyway (one at a time is the floor). Returns when all modes finish.
+    """
+    ctx = mp.get_context("spawn")
+    if num_workers is None:
+        num_workers = max(2, (os.cpu_count() or 4) // max(1, max_parallel))
+    pending = list(modes)
+    active = {}                                # mode -> Process
+    print(f"[SCHED] {len(pending)} modes, max_parallel={max_parallel}, "
+          f"num_workers/process={num_workers}")
+    while pending or active:
+        # reap finished
+        for m, p in list(active.items()):
+            if not p.is_alive():
+                p.join()
+                tag = "ok" if p.exitcode == 0 else f"FAILED exit={p.exitcode}"
+                print(f"[SCHED] mode {m} finished ({tag})")
+                del active[m]
+        # try to launch one
+        if pending and len(active) < max_parallel:
+            free, util = _gpu_free_mib()
+            load, ram = _cpu_headroom()
+            ok_gpu = (free is None) or (free >= min_gpu_free_mib)
+            ok_cpu = (load <= max_cpu_load) and (ram >= min_ram_frac)
+            can = ok_gpu and ok_cpu
+            if not can and not active:         # never deadlock: run at least one
+                print("[SCHED] resources tight but nothing running -> launching one anyway")
+                can = True
+            if can:
+                m = pending.pop(0)
+                p = ctx.Process(target=worker, args=(m, num_workers), daemon=False)
+                p.start()
+                active[m] = p
+                print(f"[SCHED] launched mode {m} | gpu_free={free}MiB util={util}% "
+                      f"load/core={load:.2f} ram_free={ram:.0%} "
+                      f"active={sorted(active)} pending={pending}")
+                time.sleep(stagger)
+                continue
+            else:
+                print(f"[SCHED] waiting for capacity | gpu_free={free}MiB "
+                      f"load/core={load:.2f} ram_free={ram:.0%} "
+                      f"active={sorted(active)} pending={pending}")
+        time.sleep(poll)
+    print("[SCHED] all modes done")
 
 
 import cv2 as cv
