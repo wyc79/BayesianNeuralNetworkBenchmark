@@ -910,7 +910,7 @@ def _cpu_headroom():
     return load, free_frac
 
 
-def _select_hyper_worker(mode, num_workers, *, data_cache_root, param_folder,
+def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, param_folder,
                          train_portion=0.9, iterations=25, folds=3, random_state=79,
                          pretrained_prior=True, prior_sigma="empirical",
                          bn_prior_sigma=1.0, size=224):
@@ -918,27 +918,43 @@ def _select_hyper_worker(mode, num_workers, *, data_cache_root, param_folder,
     cache and run select_hyper for ONE mode. Must be a module-level function so
     'spawn' child processes can pickle it by reference -- a closure / notebook-cell
     function would NOT be importable by the child. The dataset is rebuilt here
-    (from the cache path) rather than pickled across the process boundary."""
-    import cv2 as _cv
+    (from the cache path) rather than pickled across the process boundary.
+
+    log_path: a spawned child's stdout is NOT shown in the notebook cell, so when
+    set, stdout/stderr are redirected here (line-buffered) and the scheduler streams
+    the file back -- that is how select_hyper's [INFO]/[PROGRESS] lines stay visible
+    under parallel runs."""
+    import sys, cv2 as _cv
     _cv.setNumThreads(1)                      # one OpenCV thread per worker process
+    if log_path:
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        _f = open(log_path, "a", buffering=1)  # line-buffered -> tail sees lines live
+        sys.stdout = _f
+        sys.stderr = _f
+    import torch as _torch
+    _torch.set_num_threads(1)                 # limit CPU intra-op threads (many procs)
     from torchvision import datasets
     tfm = make_transforms(clahe=True, size=size, train=True, precomputed_clahe=True)
     dataset = datasets.ImageFolder(root=data_cache_root, transform=tfm)
+    print(f"[WORKER] mode={mode} starting (num_workers={num_workers})", flush=True)
     select_hyper(dataset, train_portion=train_portion, bayesian=mode,
                  iterations=iterations, folds=folds, random_state=random_state,
                  param_folder=param_folder, num_workers=num_workers, plot=False,
                  pretrained_prior=pretrained_prior, prior_sigma=prior_sigma,
                  bn_prior_sigma=bn_prior_sigma)
+    print(f"[WORKER] mode={mode} done", flush=True)
 
 
 def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
                        min_gpu_free_mib=8000, max_cpu_load=0.85, min_ram_frac=0.15,
-                       poll=10.0, stagger=25.0):
-    """Run `worker(mode, num_workers)` for each mode in its own spawned process,
-    launching a new one only when the GPU and CPU have spare capacity.
+                       poll=10.0, stagger=25.0, stagger_after=300.0,
+                       warmup_launches=2, log_dir=None):
+    """Run `worker(mode, num_workers[, log_path])` for each mode in its own spawned
+    process, launching a new one only when the GPU and CPU have spare capacity.
 
     worker        : a module-level callable (e.g. functools.partial of
-                    _select_hyper_worker) taking (mode, num_workers).
+                    _select_hyper_worker). Called as worker(mode, num_workers) when
+                    log_dir is None, or worker(mode, num_workers, log_path) when set.
     modes         : iterable of mode ids to run.
     max_parallel  : hard cap on concurrent processes.
     num_workers   : DataLoader workers PER process; None -> auto
@@ -948,8 +964,25 @@ def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
                     launch. A launch waits until GPU free mem >= min_gpu_free_mib,
                     1-min load/core <= max_cpu_load, and free RAM frac >= min_ram_frac.
     poll          : seconds between scheduler checks.
-    stagger       : seconds to wait after a launch before the next launch decision,
-                    so the new job has time to claim memory before it's judged.
+    stagger       : cooldown after each of the FIRST `warmup_launches` launches.
+                    The first couple of jobs land on an empty box, so a short pause
+                    is enough.
+    stagger_after : cooldown after every launch beyond warmup_launches (default
+                    300s = 5min). Subsequent launches need the 1-min loadavg and GPU
+                    memory to actually reflect the already-running jobs before the
+                    resource gate is meaningful, so the scheduler waits this long
+                    before even considering the next launch. The cooldown is
+                    non-blocking: log streaming and reaping continue during it, and a
+                    job finishing caps the remaining wait to `stagger`.
+    warmup_launches: number of initial launches that use the short `stagger`.
+    log_dir       : if set, each child's stdout/stderr is redirected to
+                    log_dir/mode{mode}.log and the scheduler streams new lines inline
+                    (prefixed "[mode N]"), restoring each run's [INFO]/[PROGRESS]
+                    output -- which a spawned child otherwise hides from the notebook.
+
+    Output is quiet by design: the "waiting for capacity" notice prints ONCE when a
+    wait begins, then the scheduler polls silently (child progress still streams)
+    until the state changes -- a launch or a finish -- which re-arms the notice.
 
     Never stalls: if nothing is running but resources look tight, it launches one
     job anyway (one at a time is the floor). Returns when all modes finish.
@@ -957,20 +990,54 @@ def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
     ctx = mp.get_context("spawn")
     if num_workers is None:
         num_workers = max(2, (os.cpu_count() or 4) // max(1, max_parallel))
+    if log_dir:
+        os.makedirs(log_dir, exist_ok=True)
     pending = list(modes)
     active = {}                                # mode -> Process
+    offsets = {}                               # mode -> bytes already streamed
+    launches = 0                               # total launched so far
+    next_launch_at = 0.0                       # cooldown gate (epoch seconds)
+
+    def _logpath(m):
+        return os.path.join(log_dir, f"mode{m}.log") if log_dir else None
+
+    def _drain(m):                             # stream any new child output inline
+        p = _logpath(m)
+        if not p:
+            return
+        try:
+            with open(p) as fh:
+                fh.seek(offsets.get(m, 0))
+                chunk = fh.read()
+                offsets[m] = fh.tell()
+        except FileNotFoundError:
+            return
+        for line in chunk.splitlines():
+            if line.strip():
+                print(f"[mode {m}] {line}")
+
     print(f"[SCHED] {len(pending)} modes, max_parallel={max_parallel}, "
-          f"num_workers/process={num_workers}")
+          f"num_workers/process={num_workers}"
+          + (f", logs -> {log_dir}" if log_dir else ""))
+    waiting = False
     while pending or active:
+        # stream live child progress ([INFO]/[PROGRESS] from each running mode)
+        for m in list(active):
+            _drain(m)
         # reap finished
         for m, p in list(active.items()):
             if not p.is_alive():
                 p.join()
+                _drain(m)                      # flush any remaining output
                 tag = "ok" if p.exitcode == 0 else f"FAILED exit={p.exitcode}"
                 print(f"[SCHED] mode {m} finished ({tag})")
                 del active[m]
-        # try to launch one
-        if pending and len(active) < max_parallel:
+                waiting = False                # state changed -> re-arm wait notice
+                # a freed slot is a real resource change -> don't sit out the full
+                # 5-min cooldown; wait at most the short stagger for metrics to update
+                next_launch_at = min(next_launch_at, time.time() + stagger)
+        # try to launch one (respecting the post-launch cooldown gate)
+        if pending and len(active) < max_parallel and time.time() >= next_launch_at:
             free, util = _gpu_free_mib()
             load, ram = _cpu_headroom()
             ok_gpu = (free is None) or (free >= min_gpu_free_mib)
@@ -981,15 +1048,26 @@ def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
                 can = True
             if can:
                 m = pending.pop(0)
-                p = ctx.Process(target=worker, args=(m, num_workers), daemon=False)
+                if log_dir:
+                    open(_logpath(m), "w").close()   # truncate stale log
+                    offsets[m] = 0
+                args = (m, num_workers) if not log_dir else (m, num_workers, _logpath(m))
+                p = ctx.Process(target=worker, args=args, daemon=False)
                 p.start()
                 active[m] = p
+                launches += 1
+                waiting = False
+                # short cooldown for the first warmup_launches, long one after, so
+                # the gate sees real load/memory before launching another.
+                cooldown = stagger if launches < warmup_launches else stagger_after
+                next_launch_at = time.time() + cooldown
                 print(f"[SCHED] launched mode {m} | gpu_free={free}MiB util={util}% "
                       f"load/core={load:.2f} ram_free={ram:.0%} "
-                      f"active={sorted(active)} pending={pending}")
-                time.sleep(stagger)
+                      f"active={sorted(active)} pending={pending} "
+                      f"next launch in >= {cooldown:.0f}s")
                 continue
-            else:
+            elif not waiting:                  # announce the wait exactly once
+                waiting = True
                 print(f"[SCHED] waiting for capacity | gpu_free={free}MiB "
                       f"load/core={load:.2f} ram_free={ram:.0%} "
                       f"active={sorted(active)} pending={pending}")
