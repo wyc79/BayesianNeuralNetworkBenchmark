@@ -484,7 +484,12 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 # wont print if verbose less than 10
                 print(f'[{e + 1}, {i + 1:5d}]; loss: {kernel_loss / verbose:.4f}; acc: {kernel_correct/(verbose*len(y)):.4f}')
         if diverged:
-            break
+            # weights are dead -- skip any further forward passes (validation / MC on
+            # non-finite params is what can fault a CUDA kernel and abort a worker) and
+            # return the sentinel result so BO down-ranks this config. min_val_loss /
+            # best_* hold the best epoch before divergence (inf / 0 if it never trained).
+            print("[INFO] stopping early (diverged)")
+            return (min_val_loss, best_acc, best_f1) if output else None
         if val_loader is not None:
             val_loss, val_acc, val_f1 = validate(model, val_loader, device, val_iter=val_iter)
             print(f'avg_train_loss: {train_loss/len(train_loader.dataset):.4f}, train_acc: {train_correct/len(train_loader.dataset):.4f}, avg_val_loss: {val_loss/len(val_loader.dataset):.4f}, val_acc: {val_acc:.4f}, val_f1: {val_f1:.4f}')
@@ -799,7 +804,9 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     space = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
             Integer(3, 8, name="batch_exp"),
             Real(10**-10, 10**-1, "log-uniform", name="lr"),
-            Real(0, 1, "uniform", name="kl_portion")]
+            Real(1e-4, 0.3, "log-uniform", name="kl_portion")]   # capped: kl_portion>~0.3
+            #   makes the KL term dominate and the Bayesian weights diverge (f1=0),
+            #   so the search wastes iterations. 0.3 keeps candidates trainable.
 
     @use_named_args(space)
     def objective(**params):
@@ -837,7 +844,13 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
             all_loss += [best_loss]
             all_acc += [best_acc]
             all_f1 += [best_f1]
-            del model
+            # Tear down this fold's loaders deterministically so DataLoader workers
+            # shut down NOW (freeing their shared-memory/prefetch buffers) instead of
+            # at GC time -- under several concurrent searches that accumulation is what
+            # pushes /dev/shm over the edge and aborts a worker. Also release GPU cache.
+            del model, train_loader, val_loader
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         mean_loss = np.mean(all_loss)
         mean_acc = np.mean(all_acc)
         mean_f1 = np.mean(all_f1)
