@@ -14,9 +14,10 @@ from torchhk import transform_model
 # from torchvision import transforms, datasets
 from torch.utils.data import DataLoader, random_split, WeightedRandomSampler
 from torchvision.models import resnet50, ResNet50_Weights, inception_v3
-# from torchvision.transforms.autoaugment import InterpolationMode
+from torchvision import transforms
+from torchvision.transforms import InterpolationMode
 from torch.nn.functional import one_hot
-from sklearn.metrics import f1_score
+from sklearn.metrics import f1_score, roc_auc_score, average_precision_score
 
 # Fixed input sizes per run -> let cuDNN autotune the fastest conv kernels.
 torch.backends.cudnn.benchmark = True
@@ -401,7 +402,8 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
 
 def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loader, \
     num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
-    kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0):
+    kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0,
+    history_path=None):
     min_val_loss = np.inf
     best_acc = 0
     best_f1 = 0
@@ -429,7 +431,10 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     use_amp = amp_device == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     print("[INFO] training the network...")
-    
+    # per-epoch history for later training/validation curve plots
+    history = {"epoch": [], "train_loss": [], "train_acc": [],
+               "val_loss": [], "val_acc": [], "val_f1": []}
+
     startTime = time.time()
     
     for e in range(0, epochs):
@@ -487,15 +492,265 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 best_f1 = val_f1
                 if best_path is not None:
                     save_net(model, best_path)
-    
+        # record per-epoch history (enables training/validation curve plots)
+        history["epoch"].append(e + 1)
+        history["train_loss"].append(train_loss / len(train_loader.dataset))
+        history["train_acc"].append(train_correct / len(train_loader.dataset))
+        if val_loader is not None:
+            history["val_loss"].append(val_loss / len(val_loader.dataset))
+            history["val_acc"].append(val_acc)
+            history["val_f1"].append(val_f1)
+
     print("")
     print("[INFO] Finished training")
     # print(f"total training loss: {total_loss}; overall training accuracy: {total_correct/(len(train_loader.dataset)*epochs):.4f}")
     endTime = time.time()
     print(f"[INFO] total time taken to train the model: {endTime - startTime:.2f}s")
 
+    if history_path is not None:
+        import json as _json
+        with open(history_path, "w") as _f:
+            _json.dump(history, _f)
+        print(f"[INFO] saved training history to {history_path}")
+
     if output:
         return min_val_loss, best_acc, best_f1
+
+######
+# Post-hoc evaluation: UQ / calibration / clinical metrics + bootstrap CIs.
+# All test-time -- load a trained model, MC-sample over the FULL test set, and
+# compute metrics from the predictions. No retraining, no architecture change.
+#####
+
+def _is_bayesian(net):
+    return any(hasattr(m, "weight_log_sigma") for m in net.modules())
+
+
+def _safe(fn):
+    try:
+        return float(fn())
+    except Exception:
+        return float("nan")
+
+
+@torch.no_grad()
+def mc_predict(model, loader, device, mc_samples=50):
+    """Run T stochastic forward passes over `loader`; return predictive probs.
+
+    Returns probs [T, N, C] (per-pass class probabilities) and labels [N].
+    For a deterministic (frequentist) model T is forced to 1. torchbnn layers
+    resample weights every forward even in eval mode, so eval() here only makes
+    BatchNorm deterministic. Use a NON-shuffled loader if you will compare two
+    models pairwise (so per-sample order is aligned).
+    """
+    model.to(device)
+    model.eval()
+    T = mc_samples if _is_bayesian(model) else 1
+    amp_device = "cuda" if "cuda" in str(device) else "cpu"
+    use_amp = amp_device == "cuda"
+    all_probs, all_labels = [], []
+    for x, y in loader:
+        x = x.to(device)
+        passes = []
+        for _ in range(T):
+            with torch.autocast(device_type=amp_device, enabled=use_amp):
+                logp = model(x)                      # log-softmax
+            passes.append(logp.float().exp().cpu())
+        all_probs.append(torch.stack(passes))        # [T, B, C]
+        all_labels.append(y)
+    probs = torch.cat(all_probs, dim=1).numpy()      # [T, N, C]
+    labels = torch.cat(all_labels).numpy()
+    return probs, labels
+
+
+# --- metric functions: each takes (labels [N], probs [N, C]) -> float ---
+def m_accuracy(labels, p):
+    return float((p.argmax(1) == labels).mean())
+
+def m_f1(labels, p):
+    avg = "binary" if p.shape[1] == 2 else "macro"
+    return float(f1_score(labels, p.argmax(1), average=avg))
+
+def m_nll(labels, p):
+    pt = np.clip(p[np.arange(len(labels)), labels], 1e-12, 1.0)
+    return float(-np.log(pt).mean())
+
+def m_brier(labels, p):
+    onehot = np.eye(p.shape[1])[labels]
+    return float(((p - onehot) ** 2).sum(1).mean())
+
+def m_ece(labels, p, n_bins=15):
+    conf = p.max(1); pred = p.argmax(1); correct = (pred == labels).astype(float)
+    edges = np.linspace(0.0, 1.0, n_bins + 1); e = 0.0; n = len(labels)
+    for i in range(n_bins):
+        m = (conf > edges[i]) & (conf <= edges[i + 1])
+        if m.any():
+            e += m.sum() / n * abs(correct[m].mean() - conf[m].mean())
+    return float(e)
+
+def m_auroc(labels, p):
+    return _safe(lambda: roc_auc_score(labels, p[:, 1]))
+
+def m_auprc(labels, p):
+    return _safe(lambda: average_precision_score(labels, p[:, 1]))
+
+def _counts(labels, p, thr=0.5):
+    pred = (p[:, 1] >= thr).astype(int)
+    tp = int(((pred == 1) & (labels == 1)).sum()); tn = int(((pred == 0) & (labels == 0)).sum())
+    fp = int(((pred == 1) & (labels == 0)).sum()); fn = int(((pred == 0) & (labels == 1)).sum())
+    return tp, tn, fp, fn
+
+def m_sensitivity(labels, p, thr=0.5):
+    tp, tn, fp, fn = _counts(labels, p, thr); return _safe(lambda: tp / (tp + fn))
+
+def m_specificity(labels, p, thr=0.5):
+    tp, tn, fp, fn = _counts(labels, p, thr); return _safe(lambda: tn / (tn + fp))
+
+def m_ppv(labels, p, thr=0.5):
+    tp, tn, fp, fn = _counts(labels, p, thr); return _safe(lambda: tp / (tp + fp))
+
+def m_npv(labels, p, thr=0.5):
+    tp, tn, fp, fn = _counts(labels, p, thr); return _safe(lambda: tn / (tn + fn))
+
+
+def bootstrap_ci(metric_fn, labels, probs, n_boot=2000, alpha=0.05, seed=0):
+    """Percentile bootstrap CI for metric_fn(labels, probs) by resampling the
+    test set with replacement. Returns (point, lo, hi)."""
+    rng = np.random.default_rng(seed)
+    n = len(labels)
+    stats = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)
+        stats[b] = metric_fn(labels[idx], probs[idx])
+    point = metric_fn(labels, probs)
+    lo, hi = np.nanpercentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    return float(point), float(lo), float(hi)
+
+
+def paired_bootstrap_diff(metric_fn, labels, probs_a, probs_b,
+                          n_boot=2000, alpha=0.05, seed=0):
+    """Paired bootstrap for metric(A) - metric(B) on the SAME test set. Both prob
+    arrays must be aligned to `labels` (use a non-shuffled loader for each).
+    Returns (diff, lo, hi, p_two_sided) -- p is the bootstrap p-value for H0:
+    diff == 0."""
+    rng = np.random.default_rng(seed)
+    n = len(labels)
+    diffs = np.empty(n_boot)
+    for b in range(n_boot):
+        idx = rng.integers(0, n, n)
+        diffs[b] = metric_fn(labels[idx], probs_a[idx]) - metric_fn(labels[idx], probs_b[idx])
+    point = metric_fn(labels, probs_a) - metric_fn(labels, probs_b)
+    lo, hi = np.nanpercentile(diffs, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    p = 2.0 * min(np.mean(diffs <= 0), np.mean(diffs >= 0))
+    return float(point), float(lo), float(hi), float(min(p, 1.0))
+
+
+def summarize_predictions(probs_mc, labels, num_classes=2,
+                          n_bins=15, threshold=0.5, n_boot=0, seed=0):
+    """Compute calibration + UQ + (binary) clinical metrics (and optional
+    bootstrap CIs) from PRECOMPUTED MC predictions. Split out from evaluate_uq so
+    predictions can be cached to disk and re-summarized without re-running
+    inference.
+
+    probs_mc: [T, N, C] per-pass probabilities (T may be 1); labels: [N].
+    Returns a dict:
+      metrics      -- accuracy, f1, nll, brier, ece, and (binary) auroc, auprc,
+                      sensitivity, specificity, ppv, npv
+      ci           -- {metric: (point, lo, hi)} if n_boot > 0, else {}
+      uncertainty  -- per-sample predictive_entropy (total), expected_entropy
+                      (aleatoric), mutual_information (epistemic / BALD), and
+                      positive_variance, each over all / correct / incorrect
+      reliability  -- bin_confidence, bin_accuracy, bin_count, bin_edges
+      confusion    -- [[TN, FP], [FN, TP]] at `threshold` (binary)
+      mean_probs [N,C], labels [N], probs_mc [T,N,C] -- raw, for plots / paired tests
+    """
+    probs_mc = np.asarray(probs_mc); labels = np.asarray(labels)
+    mean_probs = probs_mc.mean(0)                                      # [N, C]
+    eps = 1e-12
+    binary = (num_classes == 2 and mean_probs.shape[1] == 2)
+
+    metrics = {
+        "accuracy": m_accuracy(labels, mean_probs),
+        "f1":       m_f1(labels, mean_probs),
+        "nll":      m_nll(labels, mean_probs),
+        "brier":    m_brier(labels, mean_probs),
+        "ece":      m_ece(labels, mean_probs, n_bins),
+    }
+    if binary:
+        metrics.update({
+            "auroc":       m_auroc(labels, mean_probs),
+            "auprc":       m_auprc(labels, mean_probs),
+            "sensitivity": m_sensitivity(labels, mean_probs, threshold),
+            "specificity": m_specificity(labels, mean_probs, threshold),
+            "ppv":         m_ppv(labels, mean_probs, threshold),
+            "npv":         m_npv(labels, mean_probs, threshold),
+        })
+
+    ci = {}
+    if n_boot:
+        fns = {"accuracy": m_accuracy, "f1": m_f1, "nll": m_nll, "brier": m_brier,
+               "ece": lambda l, p: m_ece(l, p, n_bins)}
+        if binary:
+            fns.update({
+                "auroc": m_auroc, "auprc": m_auprc,
+                "sensitivity": lambda l, p: m_sensitivity(l, p, threshold),
+                "specificity": lambda l, p: m_specificity(l, p, threshold),
+                "ppv": lambda l, p: m_ppv(l, p, threshold),
+                "npv": lambda l, p: m_npv(l, p, threshold),
+            })
+        for k, fn in fns.items():
+            ci[k] = bootstrap_ci(fn, labels, mean_probs, n_boot=n_boot, seed=seed)
+
+    # uncertainty decomposition
+    pred_entropy = -(mean_probs * np.log(mean_probs + eps)).sum(1)        # total
+    exp_entropy  = -(probs_mc * np.log(probs_mc + eps)).sum(2).mean(0)    # aleatoric
+    mutual_info  = pred_entropy - exp_entropy                            # epistemic (BALD)
+    pos_var      = probs_mc[:, :, 1].var(0) if binary else probs_mc.var(0).sum(1)
+    pred_label   = mean_probs.argmax(1)
+    correct      = (pred_label == labels)
+    def _split(a):
+        return {"all": float(a.mean()),
+                "correct": float(a[correct].mean()) if correct.any() else float("nan"),
+                "incorrect": float(a[~correct].mean()) if (~correct).any() else float("nan")}
+    uncertainty = {
+        "predictive_entropy": _split(pred_entropy),
+        "expected_entropy":   _split(exp_entropy),
+        "mutual_information": _split(mutual_info),
+        "positive_variance":  _split(pos_var),
+        "mc_samples":         int(probs_mc.shape[0]),
+    }
+
+    # reliability diagram data
+    conf = mean_probs.max(1); edges = np.linspace(0.0, 1.0, n_bins + 1)
+    bin_conf, bin_acc, bin_cnt = [], [], []
+    for i in range(n_bins):
+        m = (conf > edges[i]) & (conf <= edges[i + 1])
+        bin_cnt.append(int(m.sum()))
+        bin_conf.append(float(conf[m].mean()) if m.any() else float("nan"))
+        bin_acc.append(float((pred_label[m] == labels[m]).mean()) if m.any() else float("nan"))
+    reliability = {"bin_confidence": bin_conf, "bin_accuracy": bin_acc,
+                   "bin_count": bin_cnt, "bin_edges": edges.tolist()}
+
+    out = {"metrics": metrics, "ci": ci, "uncertainty": uncertainty,
+           "reliability": reliability, "mean_probs": mean_probs, "labels": labels,
+           "probs_mc": probs_mc}
+    if binary:
+        tp, tn, fp, fn = _counts(labels, mean_probs, threshold)
+        out["confusion"] = [[tn, fp], [fn, tp]]
+    return out
+
+
+def evaluate_uq(model, loader, device, mc_samples=50, num_classes=2,
+                n_bins=15, threshold=0.5, n_boot=0, seed=0):
+    """Run MC inference over `loader`, then summarize. Returns the dict described
+    in summarize_predictions. To cache results and avoid re-running inference:
+    call mc_predict yourself, save the probs_mc/labels arrays (e.g. np.savez),
+    and pass them to summarize_predictions on reload."""
+    probs_mc, labels = mc_predict(model, loader, device, mc_samples)
+    return summarize_predictions(probs_mc, labels, num_classes=num_classes,
+                                 n_bins=n_bins, threshold=threshold,
+                                 n_boot=n_boot, seed=seed)
+
 
 #### selecting the best hyper parameter
 
@@ -645,6 +900,33 @@ class AddGaussianNoise(object):
             return tensor + torch.randn_like(tensor) * self.std
         return tensor
 
+
+def make_transforms(clahe=True, size=224, train=True, resize=None):
+    """Single source of truth for the CXR transform pipelines (so the notebooks
+    don't drift). clahe: apply CLAHE; size: model input (224 ResNet, 299 Inception);
+    train: augmented pipeline vs deterministic eval; resize: pre-crop size for eval
+    (defaults 224->232, 299->342)."""
+    norm = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    pre = [CLAHE(use=clahe, clipLimit=3.0, tileGridSize=(8, 8))]
+    if train:
+        return transforms.Compose(pre + [
+            transforms.RandomResizedCrop([size, size], scale=(0.85, 1.0), ratio=(0.95, 1.05),
+                                         interpolation=InterpolationMode.BILINEAR),
+            transforms.RandomAffine(degrees=(-15, 15), translate=(0.1, 0.1)),
+            transforms.ColorJitter(brightness=0.2, contrast=0.2),
+            transforms.ToTensor(),
+            norm,
+            transforms.RandomApply([transforms.GaussianBlur(kernel_size=5, sigma=(0.1, 0.5))], p=0.25),
+            AddGaussianNoise(std=0.03, p=0.3),
+        ])
+    if resize is None:
+        resize = {224: 232, 299: 342}.get(size, round(size * 232 / 224))
+    return transforms.Compose(pre + [
+        transforms.Resize([resize, resize], interpolation=InterpolationMode.BILINEAR),
+        transforms.CenterCrop([size, size]),
+        transforms.ToTensor(),
+        norm,
+    ])
 
 
 if __name__ == "__main__":

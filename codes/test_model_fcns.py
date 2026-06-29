@@ -12,7 +12,7 @@ and fully-Bayesian (4).
 import os, tempfile, traceback
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, DataLoader
 from torch.optim import Adam
 
 import model_fcns as fcns
@@ -146,6 +146,41 @@ def t_pretrained_prior():
     assert torch.isfinite(loss), "non-finite loss with pretrained_prior"
 
 
+def t_evaluate_uq():
+    """Post-hoc evaluation: full-test-set UQ/calibration/clinical metrics +
+    bootstrap CIs, plus the paired-bootstrap helper."""
+    ds = SyntheticChest(16)
+    loader = DataLoader(ds, batch_size=4, shuffle=False)   # shuffle=False for alignment
+    net, _ = fcns.build_net(bayesian=4, weights=None, num_classes=NUM_CLASSES)
+    res = fcns.evaluate_uq(net, loader, DEVICE, mc_samples=3,
+                           num_classes=NUM_CLASSES, n_boot=50, seed=0)
+
+    m = res["metrics"]
+    for k in ["accuracy", "f1", "nll", "brier", "ece",
+              "auroc", "auprc", "sensitivity", "specificity", "ppv", "npv"]:
+        assert k in m, f"missing metric {k}"
+    assert 0.0 <= m["ece"] <= 1.0
+    # epistemic uncertainty (mutual information) is non-negative
+    assert res["uncertainty"]["mutual_information"]["all"] >= -1e-6
+    assert res["uncertainty"]["mc_samples"] == 3            # Bayesian -> T honored
+    # bootstrap CI present and ordered
+    pt, lo, hi = res["ci"]["f1"]
+    assert lo <= pt <= hi + 1e-9
+    assert res["mean_probs"].shape == (len(ds), NUM_CLASSES)
+    assert len(res["reliability"]["bin_count"]) == 15
+    assert np.array(res["confusion"]).shape == (2, 2)
+
+    # deterministic model -> single forward pass
+    net0, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES)
+    res0 = fcns.evaluate_uq(net0, loader, DEVICE, mc_samples=10, num_classes=NUM_CLASSES)
+    assert res0["uncertainty"]["mc_samples"] == 1
+
+    # paired bootstrap of identical predictions -> zero difference, valid p
+    labels, p = res["labels"], res["mean_probs"]
+    d, blo, bhi, pval = fcns.paired_bootstrap_diff(fcns.m_accuracy, labels, p, p, n_boot=50)
+    assert abs(d) < 1e-9 and 0.0 <= pval <= 1.0
+
+
 def t_save_load_roundtrip():
     net, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES)
     with tempfile.TemporaryDirectory() as d:
@@ -172,6 +207,21 @@ def t_clahe():
         assert out.size == (IMG, IMG)
 
 
+def t_make_transforms():
+    """make_transforms builds working train/eval pipelines for both input sizes
+    and both CLAHE settings; output is a finite CxHxH tensor at the target size."""
+    from PIL import Image
+    img = Image.fromarray((np.random.rand(256, 256, 3) * 255).astype(np.uint8))
+    for size in (224, 299):
+        for clahe in (True, False):
+            tr = fcns.make_transforms(clahe=clahe, size=size, train=True)
+            ev = fcns.make_transforms(clahe=clahe, size=size, train=False)
+            xt, xe = tr(img), ev(img)
+            assert torch.is_tensor(xt) and xt.shape == (3, size, size), (size, clahe, xt.shape)
+            assert torch.is_tensor(xe) and xe.shape == (3, size, size), (size, clahe, xe.shape)
+            assert torch.isfinite(xt).all() and torch.isfinite(xe).all()
+
+
 if __name__ == "__main__":
     print(f"torch {torch.__version__} | device {DEVICE}\n")
     check("build_net + forward (bayes 0/1/2/3/4)", t_build_and_forward)
@@ -179,9 +229,11 @@ if __name__ == "__main__":
     check("train + validate (bayes 0/1/2/3/4)", t_train_validate)
     check("prior_sigma overrides (empirical/fan_in/bad)", t_prior_overrides)
     check("pretrained_prior (backbone anchored, head zeroed)", t_pretrained_prior)
+    check("evaluate_uq + bootstrap/paired (post-hoc eval)", t_evaluate_uq)
     check("save_net / load_net round-trip", t_save_load_roundtrip)
     check("param_summary", t_param_summary)
     check("CLAHE transform", t_clahe)
+    check("make_transforms (train/eval, 224/299)", t_make_transforms)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)
