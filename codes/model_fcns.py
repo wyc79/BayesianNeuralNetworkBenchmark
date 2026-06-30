@@ -406,7 +406,9 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
 def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loader, \
     num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
     kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0,
-    history_path=None):
+    history_path=None, val_every=1):
+    # val_every: validate only every Nth epoch (plus always the last one) to cut
+    # validation cost during the search. val_every=1 -> every epoch (default).
     min_val_loss = np.inf
     best_acc = 0
     best_f1 = 0
@@ -490,7 +492,12 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
             # best_* hold the best epoch before divergence (inf / 0 if it never trained).
             print("[INFO] stopping early (diverged)")
             return (min_val_loss, best_acc, best_f1) if output else None
-        if val_loader is not None:
+        # Validate every `val_every` epochs (and always the final epoch, so the run
+        # always ends with a fresh val score). With val_every=2 this validates on the
+        # even epochs (2, 4, ..., epochs), roughly halving validation cost.
+        do_val = (val_loader is not None) and (
+            ((e + 1) % val_every == 0) or ((e + 1) == epochs))
+        if do_val:
             val_loss, val_acc, val_f1 = validate(model, val_loader, device, val_iter=val_iter)
             print(f'avg_train_loss: {train_loss/len(train_loader.dataset):.4f}, train_acc: {train_correct/len(train_loader.dataset):.4f}, avg_val_loss: {val_loss/len(val_loader.dataset):.4f}, val_acc: {val_acc:.4f}, val_f1: {val_f1:.4f}')
             if min_val_loss > val_loss:
@@ -500,14 +507,20 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 best_f1 = val_f1
                 if best_path is not None:
                     save_net(model, best_path)
-        # record per-epoch history (enables training/validation curve plots)
+        # record per-epoch history (enables training/validation curve plots). On
+        # skipped-validation epochs, store NaN so val arrays stay aligned with epochs.
         history["epoch"].append(e + 1)
         history["train_loss"].append(train_loss / len(train_loader.dataset))
         history["train_acc"].append(train_correct / len(train_loader.dataset))
         if val_loader is not None:
-            history["val_loss"].append(val_loss / len(val_loader.dataset))
-            history["val_acc"].append(val_acc)
-            history["val_f1"].append(val_f1)
+            if do_val:
+                history["val_loss"].append(val_loss / len(val_loader.dataset))
+                history["val_acc"].append(val_acc)
+                history["val_f1"].append(val_f1)
+            else:
+                history["val_loss"].append(float("nan"))
+                history["val_acc"].append(float("nan"))
+                history["val_f1"].append(float("nan"))
 
     print("")
     print("[INFO] Finished training")
@@ -765,6 +778,7 @@ def evaluate_uq(model, loader, device, mc_samples=50, num_classes=2,
 from skopt import gp_minimize, dump, load
 from skopt.space import Real, Integer, Categorical
 from skopt.utils import use_named_args
+from skopt.callbacks import CheckpointSaver
 import functools
 # import multiprocessing 
 import torch.multiprocessing as mp
@@ -788,7 +802,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     print(f"Set sample weights: {class_weight}")
     startTime = time.time()
     i_iter = 0
-    val_iter = 5
+    val_iter = 4
     if not bayesian:
         val_iter = 1
 
@@ -839,7 +853,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
                                 init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader,
                                 num_classes=num_classes, val_loader=val_loader, best_path=None,
                                 inplace=True, output=True, kl_portion=kl_portion, val_iter=val_iter,
-                                prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
+                                prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma, val_every=2)
             print(f"[PROGRESS] Fold {i+1}, val_loss: {best_loss:.4f}, val_acc: {best_acc:.4f}, val_f1: {best_f1:.4f}, time: {time.time()-fold_start:.1f}s")
             all_loss += [best_loss]
             all_acc += [best_acc]
@@ -860,7 +874,34 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
         print("")
         return -mean_f1
 
-    gp = gp_minimize(objective, space, n_calls=iterations, random_state=random_state, x0=x0)
+    # Incremental checkpoint -> resume. CheckpointSaver dumps the FULL skopt state
+    # (every evaluated point + score) to checkpoint_{mode}.pkl after each iteration,
+    # so a Colab disconnect mid-search loses nothing. On restart, reload the points
+    # and continue for the remaining iterations -- so just re-run the cell and it
+    # picks up where it stopped. (store_objective=False: don't pickle the closure /
+    # dataset, only the search state.)
+    # Decorrelate the per-mode searches. With a single shared random_state every
+    # mode evaluates the SAME random initial points, so they all spend their
+    # exploration budget on the identical combos (incl. the same divergent ones).
+    # Offsetting by the mode id gives each mode an independent search while staying
+    # fully reproducible. Resume recomputes the same seed, so checkpoints still work.
+    search_seed = random_state + bayesian if random_state is not None else None
+    ckpt_path = os.path.join(param_folder, f"checkpoint_{bayesian}.pkl")
+    saver = CheckpointSaver(ckpt_path, store_objective=False)
+    x0_resume, y0_resume, n_done = x0, None, 0
+    if os.path.exists(ckpt_path):
+        prev = load(ckpt_path)
+        x0_resume, y0_resume = prev.x_iters, list(prev.func_vals)
+        n_done = len(prev.func_vals)
+        print(f"[INFO] resuming mode {bayesian} from checkpoint: {n_done}/{iterations} done")
+    remaining = iterations - n_done
+    i_iter = n_done                       # continue the printed Combination count
+    if remaining > 0:
+        gp = gp_minimize(objective, space, n_calls=remaining, x0=x0_resume,
+                         y0=y0_resume, random_state=search_seed, callback=[saver])
+    else:
+        print(f"[INFO] mode {bayesian} already complete ({n_done} iters); skipping search")
+        gp = load(ckpt_path)
     with open(os.path.join(param_folder, f"param_{bayesian}.txt"), 'w') as f:
         f.write(f"Optimizer: {gp.x[0].__name__}\n")
         f.write(f"Batch size: {2 ** gp.x[1]}\n")
@@ -946,6 +987,11 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
         sys.stderr = _f
     import torch as _torch
     _torch.set_num_threads(1)                 # limit CPU intra-op threads (many procs)
+    import warnings as _warnings
+    # child procs don't inherit the notebook's warning filter; silence the torchhk
+    # "Input Model is CHANGED because inplace=True" notice (expected -- each fold
+    # builds a fresh model, so in-place conversion is harmless) plus other noise.
+    _warnings.filterwarnings("ignore")
     from torchvision import datasets
     tfm = make_transforms(clahe=True, size=size, train=True, precomputed_clahe=True)
     dataset = datasets.ImageFolder(root=data_cache_root, transform=tfm)
