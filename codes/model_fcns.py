@@ -897,8 +897,17 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     remaining = iterations - n_done
     i_iter = n_done                       # continue the printed Combination count
     if remaining > 0:
+        # On resume, x0_resume/y0_resume already supply the completed evaluations,
+        # so the initial random-exploration budget is (partly) spent. skopt still
+        # requires n_calls >= n_initial_points (default 10) and, since y0 is given,
+        # counts none of x0 toward it -- so once remaining < 10 (e.g. mode 0 with
+        # 29/30 done -> n_calls=1) it raises "Expected n_calls >= 10". Shrink
+        # n_initial_points by the number already done so the remaining calls go
+        # straight to the GP surrogate; clamps to 0 once >=10 points exist.
+        n_initial = max(0, 10 - n_done)
         gp = gp_minimize(objective, space, n_calls=remaining, x0=x0_resume,
-                         y0=y0_resume, random_state=search_seed, callback=[saver])
+                         y0=y0_resume, random_state=search_seed, callback=[saver],
+                         n_initial_points=n_initial)
     else:
         print(f"[INFO] mode {bayesian} already complete ({n_done} iters); skipping search")
         gp = load(ckpt_path)
