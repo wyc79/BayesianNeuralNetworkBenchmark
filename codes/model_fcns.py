@@ -791,7 +791,8 @@ from skopt.plots import plot_convergence
 
 def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4,
                 random_state = 79, param_folder=None, num_workers=12, plot=False, x0=None,
-                pretrained_prior=False, prior_sigma="empirical", bn_prior_sigma=1.0):
+                pretrained_prior=False, prior_sigma="empirical", bn_prior_sigma=1.0,
+                lr_bounds=(10**-10, 10**-1)):
     # NOTE: x0 format changed -- the search space's 2nd dimension is now the
     # batch-size EXPONENT (batch = 2**exp, valid 3..8 -> batch 8..256), not the raw
     # batch size. Any x0 saved before this change must be converted (e.g. batch 16
@@ -817,7 +818,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     # ordinal, which the GP surrogate can exploit (unlike a one-hot Categorical).
     space = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
             Integer(3, 8, name="batch_exp"),
-            Real(10**-10, 10**-1, "log-uniform", name="lr"),
+            Real(lr_bounds[0], lr_bounds[1], "log-uniform", name="lr"),
             Real(1e-4, 0.3, "log-uniform", name="kl_portion")]   # capped: kl_portion>~0.3
             #   makes the KL term dominate and the Bayesian weights diverge (f1=0),
             #   so the search wastes iterations. 0.3 keeps candidates trainable.
