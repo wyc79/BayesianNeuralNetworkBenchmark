@@ -9,6 +9,7 @@ uncertainty quantification.
 |----------|---------|------|
 | `codes/code_select_resnet.ipynb` | Bayesian-optimization hyperparameter search, one search per mode | [![Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wyc79/BayesianNeuralNetworkBenchmark/blob/main/codes/code_select_resnet.ipynb) |
 | `codes/code_final.ipynb` | Final training + full-test-set post-hoc evaluation (UQ, calibration, clinical metrics, bootstrap CIs) | [![Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wyc79/BayesianNeuralNetworkBenchmark/blob/main/codes/code_final.ipynb) |
+| `codes/code_kl_sensitivity.ipynb` | KL-portion sensitivity diagnostic: sweep `kl_portion` at fixed lr/opt/batch to see where the posterior collapses (low KL) vs diverges (high KL) | [![Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/wyc79/BayesianNeuralNetworkBenchmark/blob/main/codes/code_kl_sensitivity.ipynb) |
 
 All model, training, and evaluation logic lives in `codes/model_fcns.py`; the
 notebooks orchestrate it. `codes/test_model_fcns.py` holds unit tests.
