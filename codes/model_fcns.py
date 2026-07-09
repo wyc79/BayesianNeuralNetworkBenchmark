@@ -406,9 +406,21 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
 def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loader, \
     num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
     kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0,
-    history_path=None, val_every=1):
+    history_path=None, val_every=1, patience=None, min_delta=0.0):
     # val_every: validate only every Nth epoch (plus always the last one) to cut
     # validation cost during the search. val_every=1 -> every epoch (default).
+    #
+    # Early stopping (patience/min_delta): if patience is not None, training stops
+    # once `patience` CONSECUTIVE validated epochs pass without a SIGNIFICANT drop in
+    # val_loss. "Significant" is RELATIVE: val_loss must beat the running best by more
+    # than min_delta as a fraction (min_delta=1e-3 -> must improve by >0.1%). Relative
+    # (not absolute) because val_loss magnitude varies wildly across modes -- the KL
+    # term makes fully-Bayesian val_loss orders larger than the frequentist one -- so a
+    # single absolute threshold would be meaningless. patience=None -> never stop early
+    # (runs the full `epochs`), preserving the original behaviour. Only validated
+    # epochs count toward patience (matters when val_every > 1). The best checkpoint is
+    # already saved whenever val_loss improves, so stopping early never loses the best
+    # model.
     min_val_loss = np.inf
     best_acc = 0
     best_f1 = 0
@@ -441,7 +453,14 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                "val_loss": [], "val_acc": [], "val_f1": []}
 
     startTime = time.time()
-    
+
+    # Early-stopping state: es_best is the best val_loss that has "reset" the patience
+    # counter; es_wait counts consecutive validated epochs since the last significant
+    # improvement. Seeded from any loaded-checkpoint loss (min_val_loss).
+    es_best = min_val_loss
+    es_wait = 0
+    stop_early = False
+
     for e in range(0, epochs):
         print("")
         print(f"[PROGRESS] EPOCH {e+1}")
@@ -507,6 +526,21 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 best_f1 = val_f1
                 if best_path is not None:
                     save_net(model, best_path)
+            # Early stopping: did this validated epoch improve val_loss by more than
+            # min_delta (relative)? If yes, reset the patience counter; else advance it,
+            # and stop once it reaches `patience`.
+            if patience is not None:
+                if val_loss < es_best * (1.0 - min_delta):
+                    es_best = val_loss
+                    es_wait = 0
+                else:
+                    es_wait += 1
+                    print(f"[EARLYSTOP] no significant val_loss improvement "
+                          f"({es_wait}/{patience}); best={es_best:.6f}, this={val_loss:.6f}")
+                    if es_wait >= patience:
+                        print(f"[EARLYSTOP] stopping at epoch {e + 1}: no >"
+                              f"{min_delta:.2%} val_loss improvement for {patience} evals")
+                        stop_early = True
         # record per-epoch history (enables training/validation curve plots). On
         # skipped-validation epochs, store NaN so val arrays stay aligned with epochs.
         history["epoch"].append(e + 1)
@@ -521,6 +555,9 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 history["val_loss"].append(float("nan"))
                 history["val_acc"].append(float("nan"))
                 history["val_f1"].append(float("nan"))
+
+        if stop_early:                 # patience exhausted -> end after logging this epoch
+            break
 
     print("")
     print("[INFO] Finished training")
@@ -1012,6 +1049,109 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
                  pretrained_prior=pretrained_prior, prior_sigma=prior_sigma,
                  bn_prior_sigma=bn_prior_sigma)
     print(f"[WORKER] mode={mode} done", flush=True)
+
+
+def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_dir,
+                        data_root, clahe_cache_root, val_per_class=50, num_classes=2,
+                        train_prior="empirical", bn_prior_sigma=1.0, epochs=100,
+                        patience=10, min_delta=1e-3, size=224, device=None):
+    """Top-level worker for run_modes_parallel: train ONE (mode, CLAHE) model to
+    completion, then write its result. This is the final-training analogue of
+    _select_hyper_worker -- module-level so 'spawn' children can pickle it by
+    reference, rebuilding the dataset from the CLAHE cache inside the child rather
+    than pickling it across the process boundary.
+
+    job          : the job id run_modes_parallel hands to the worker as its first
+                   positional arg. Here it is the string "<mode>_<CLAHE|original>"
+                   (e.g. "3_CLAHE"), so the same scheduler can drive the 10
+                   (mode x CLAHE) final-training jobs instead of 5 bare modes.
+    param_dirs   : {False: noclahe_param_dir, True: clahe_param_dir}; the worker
+                   loads its own gp_{mode}.pkl (selected hyperparameters) from the
+                   dir matching its CLAHE setting -- nothing is hand-transcribed.
+    epochs       : max epochs (final training runs to 100 unless early-stopped).
+    patience/min_delta : early stopping, forwarded to train() -- stop after
+                   `patience` validated epochs with no >min_delta (relative) drop
+                   in val_loss.
+
+    Like _select_hyper_worker, stdout/stderr are redirected to log_path (when set)
+    so each run's [INFO]/[PROGRESS]/[EARLYSTOP] lines stay visible while several
+    jobs run in parallel. Each job saves its best checkpoint + per-epoch history
+    and writes a small trainres_{tag}.json the notebook aggregates afterwards."""
+    import sys, os, time, json
+    import cv2 as _cv
+    _cv.setNumThreads(1)                       # one OpenCV thread per worker process
+    if log_path:
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        _f = open(log_path, "a", buffering=1)  # line-buffered -> tail sees lines live
+        sys.stdout = _f
+        sys.stderr = _f
+    import torch as _torch
+    _torch.set_num_threads(1)                  # limit CPU intra-op threads (many procs)
+    import warnings as _warnings
+    _warnings.filterwarnings("ignore")
+    import numpy as _np
+    from torchvision import datasets
+    from torch.utils.data import DataLoader, Subset
+    from skopt import load as _skload
+
+    dev = device or ("cuda" if _torch.cuda.is_available() else "cpu")
+    mode_str, cla_str = job.rsplit("_", 1)     # "3_CLAHE" -> ("3", "CLAHE")
+    mode = int(mode_str)
+    cla = (cla_str == "CLAHE")
+    tag = f"{mode}_{cla_str}"
+    print(f"[WORKER] job={job} (mode={mode}, CLAHE={cla}) starting on {dev} "
+          f"(num_workers={num_workers})", flush=True)
+    start_time = time.time()
+
+    # Selected hyperparameters straight from the per-CLAHE BO result (batch was
+    # optimized as an exponent -> 2**exp).
+    gp = _skload(os.path.join(param_dirs[cla], f"gp_{mode}.pkl"))
+    opt, batch_exp, lr, kl = gp.x
+    b = 2 ** int(batch_exp)
+    print(f"[META] mode={mode}, CLAHE={cla} | opt={opt.__name__}, batch={b}, "
+          f"lr={lr:.2e}, kl_portion={kl:.4f}", flush=True)
+    val_iter = 12 if mode else 1
+
+    # Dataset from the CLAHE cache (built once, reused). Balanced validation set:
+    # val_per_class images per class sampled from train with a fixed seed (79), so
+    # every model -- sequential or parallel -- sees the same split.
+    cache_train = ensure_clahe_cache(os.path.join(data_root, 'train'),
+                                     clahe_cache_root, use_clahe=cla)
+    train_transform = make_transforms(clahe=cla, size=size, train=True, precomputed_clahe=True)
+    eval_transform = make_transforms(clahe=cla, size=size, train=False, precomputed_clahe=True)
+    train_full = datasets.ImageFolder(cache_train, transform=train_transform)
+    val_full = datasets.ImageFolder(cache_train, transform=eval_transform)
+    _targets = _np.array(train_full.targets)
+    _rng = _np.random.default_rng(79)
+    _val_idx = _np.concatenate([
+        _rng.choice(_np.where(_targets == c)[0], size=val_per_class, replace=False)
+        for c in _np.unique(_targets)])
+    _is_val = _np.zeros(len(_targets), dtype=bool); _is_val[_val_idx] = True
+    val_set = Subset(val_full, _np.where(_is_val)[0].tolist())
+    train_set = Subset(train_full, _np.where(~_is_val)[0].tolist())
+
+    model, _ = build_net(bayesian=mode, num_classes=num_classes, pretrained_prior=True,
+                         prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma)
+    train_loader = get_loader(train_set, batch_size=b, num_workers=num_workers)
+    val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
+                            pin_memory=(dev == 'cuda'), prefetch_factor=4)
+
+    save_path = os.path.join(saved_dir, f"best_{tag}")
+    best_val_loss, best_acc, best_f1 = train(
+        bayes=mode, model=model, device=dev, init_lr=lr, epochs=epochs, verbose=0,
+        optimizer=opt, train_loader=train_loader, num_classes=num_classes,
+        val_loader=val_loader, best_path=save_path, inplace=True, output=True,
+        kl_portion=kl, val_iter=val_iter, prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma,
+        patience=patience, min_delta=min_delta,
+        history_path=os.path.join(saved_dir, f"history_{tag}.json"))
+
+    elapsed = time.time() - start_time
+    res = {"mode": mode, "clahe": cla, "best_val_loss": float(best_val_loss),
+           "best_acc": float(best_acc), "best_f1": float(best_f1), "seconds": elapsed}
+    with open(os.path.join(saved_dir, f"trainres_{tag}.json"), "w") as _rf:
+        json.dump(res, _rf, indent=2)
+    print(f"[WORKER] job={job} done in {elapsed:.1f}s | "
+          f"val_loss={best_val_loss:.4f} acc={best_acc:.4f} f1={best_f1:.4f}", flush=True)
 
 
 def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
