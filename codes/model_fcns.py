@@ -1154,6 +1154,114 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
           f"val_loss={best_val_loss:.4f} acc={best_acc:.4f} f1={best_f1:.4f}", flush=True)
 
 
+def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir,
+                     data_root, clahe_cache_root, sweep_clahe=False, val_per_class=50,
+                     num_classes=2, train_prior="empirical", bn_prior_sigma=1.0,
+                     epochs=15, mc_samples=20, size=224, device=None):
+    """Top-level worker for the KL-portion sensitivity sweep: train ONE (mode, kl)
+    job -- holding the mode's BO-selected opt/batch/lr fixed and overriding only
+    kl_portion -- then measure calibration + posterior collapse and write the
+    result. Module-level (like _select_hyper_worker / _train_final_worker) so
+    'spawn' children can pickle it; the dataset is rebuilt from the CLAHE cache
+    inside the child.
+
+    job          : "<mode>_kl<value>" (e.g. "4_kl0.001"), the id run_modes_parallel
+                   passes as the first positional arg -- one job per (mode, kl) cell
+                   of the sweep grid.
+    epochs       : FIXED training length (no early stopping) so every kl gets the
+                   same budget and the runs are comparable.
+    Records per run: acc / f1 / ece (calibration), post_sigma (mean posterior weight
+    std -- low => collapsed toward a point estimate), pred_entropy, and a diverged
+    flag; written to results_dir/klres_{job}.json for the notebook to aggregate."""
+    import sys, os, time, json
+    import cv2 as _cv
+    _cv.setNumThreads(1)
+    if log_path:
+        os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+        _f = open(log_path, "a", buffering=1)
+        sys.stdout = _f
+        sys.stderr = _f
+    import torch as _torch
+    _torch.set_num_threads(1)
+    import warnings as _warnings
+    _warnings.filterwarnings("ignore")
+    import numpy as _np
+    from torchvision import datasets
+    from torch.utils.data import DataLoader, Subset
+    from skopt import load as _skload
+
+    def _mean_post_sigma(m):
+        sig = [l.weight_log_sigma.detach().exp().flatten()
+               for l in m.modules() if hasattr(l, "weight_log_sigma")]
+        return float(_torch.cat(sig).mean().cpu()) if sig else float("nan")
+
+    dev = device or ("cuda" if _torch.cuda.is_available() else "cpu")
+    mode_str, kl_str = job.split("_kl")        # "4_kl0.001" -> ("4", "0.001")
+    mode = int(mode_str)
+    kl = float(kl_str)
+    print(f"[WORKER] job={job} (mode={mode}, kl={kl:g}) starting on {dev} "
+          f"(num_workers={num_workers})", flush=True)
+    start_time = time.time()
+
+    # BO-selected opt/batch/lr for this (mode, CLAHE); kl is the swept override.
+    gp = _skload(os.path.join(param_dirs[sweep_clahe], f"gp_{mode}.pkl"))
+    opt, batch_exp, lr, kl_bo = gp.x
+    b = 2 ** int(batch_exp)
+    val_iter = 12 if mode else 1
+    print(f"[META] mode={mode} | FIXED opt={opt.__name__}, batch={b}, lr={lr:.2e} "
+          f"(BO kl was {kl_bo:.4f}); this run kl={kl:g}", flush=True)
+
+    # dataset + balanced val split (same seed 79 as final training)
+    cache_train = ensure_clahe_cache(os.path.join(data_root, 'train'),
+                                     clahe_cache_root, use_clahe=sweep_clahe)
+    train_transform = make_transforms(clahe=sweep_clahe, size=size, train=True, precomputed_clahe=True)
+    eval_transform = make_transforms(clahe=sweep_clahe, size=size, train=False, precomputed_clahe=True)
+    train_full = datasets.ImageFolder(cache_train, transform=train_transform)
+    val_full = datasets.ImageFolder(cache_train, transform=eval_transform)
+    _targets = _np.array(train_full.targets)
+    _rng = _np.random.default_rng(79)
+    _val_idx = _np.concatenate([
+        _rng.choice(_np.where(_targets == c)[0], size=val_per_class, replace=False)
+        for c in _np.unique(_targets)])
+    _is_val = _np.zeros(len(_targets), dtype=bool); _is_val[_val_idx] = True
+    val_set = Subset(val_full, _np.where(_is_val)[0].tolist())
+    train_set = Subset(train_full, _np.where(~_is_val)[0].tolist())
+    val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
+                            pin_memory=(dev == 'cuda'), prefetch_factor=4)
+
+    model, _ = build_net(bayesian=mode, num_classes=num_classes, pretrained_prior=True,
+                         prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma)
+    train_loader = get_loader(train_set, batch_size=b, num_workers=num_workers)
+    # fixed-length run (patience=None) so every kl gets the same training budget
+    val_loss, _, _ = train(
+        bayes=mode, model=model, device=dev, init_lr=lr, epochs=epochs, verbose=0,
+        optimizer=opt, train_loader=train_loader, num_classes=num_classes,
+        val_loader=val_loader, best_path=None, inplace=True, output=True,
+        kl_portion=kl, val_iter=val_iter, prior_sigma=train_prior,
+        bn_prior_sigma=bn_prior_sigma, patience=None)
+
+    psig = _mean_post_sigma(model)
+    diverged = (not _np.isfinite(val_loss)) or (not _np.isfinite(psig))
+    if diverged:
+        acc = f1 = ece = ent = float("nan")   # non-finite weights can fault CUDA -> skip MC
+    else:
+        probs_mc, labels = mc_predict(model, val_loader, dev, mc_samples=mc_samples)
+        mean_probs = probs_mc.mean(0)
+        acc = m_accuracy(labels, mean_probs)
+        f1 = m_f1(labels, mean_probs)
+        ece = m_ece(labels, mean_probs)
+        ent = float(-(mean_probs * _np.log(_np.clip(mean_probs, 1e-12, 1.0))).sum(1).mean())
+
+    rec = {"mode": mode, "kl_portion": kl, "val_loss": float(val_loss), "acc": acc,
+           "f1": f1, "ece": ece, "pred_entropy": ent, "post_sigma": psig,
+           "diverged": bool(diverged), "seconds": time.time() - start_time}
+    with open(os.path.join(results_dir, f"klres_{job}.json"), "w") as _rf:
+        json.dump(rec, _rf, indent=2)
+    print(f"[WORKER] job={job} done | acc={acc:.4f} f1={f1:.4f} ece={ece:.4f} "
+          f"post_sigma={psig:.4f} entropy={ent:.4f}"
+          + ("  <-- DIVERGED" if diverged else ""), flush=True)
+
+
 def run_modes_parallel(worker, modes, max_parallel=2, num_workers=None,
                        min_gpu_free_mib=8000, max_cpu_load=0.85, min_ram_frac=0.15,
                        poll=10.0, stagger=25.0, stagger_after=300.0,
