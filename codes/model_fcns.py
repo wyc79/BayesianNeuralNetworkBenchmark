@@ -1083,7 +1083,7 @@ def _cpu_headroom():
 def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, param_folder,
                          train_portion=0.9, iterations=25, folds=3, random_state=79,
                          pretrained_prior=True, prior_sigma="empirical",
-                         bn_prior_sigma=1.0, size=224):
+                         bn_prior_sigma=1.0, size=224, lr_bounds=(1e-10, 1e-1)):
     """Top-level worker for run_modes_parallel: rebuild the dataset from the CLAHE
     cache and run select_hyper for ONE mode. Must be a module-level function so
     'spawn' child processes can pickle it by reference -- a closure / notebook-cell
@@ -1116,7 +1116,7 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
                  iterations=iterations, folds=folds, random_state=random_state,
                  param_folder=param_folder, num_workers=num_workers, plot=False,
                  pretrained_prior=pretrained_prior, prior_sigma=prior_sigma,
-                 bn_prior_sigma=bn_prior_sigma)
+                 bn_prior_sigma=bn_prior_sigma, lr_bounds=lr_bounds)
     print(f"[WORKER] mode={mode} done", flush=True)
 
 
