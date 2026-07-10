@@ -406,26 +406,32 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
 def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loader, \
     num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
     kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0,
-    history_path=None, val_every=1, patience=None, min_delta=0.0):
+    history_path=None, val_every=1, patience=None, min_delta=0.0, diverge_factor=3.0,
+    resume_path=None, ckpt_every=1):
     # val_every: validate only every Nth epoch (plus always the last one) to cut
     # validation cost during the search. val_every=1 -> every epoch (default).
     #
-    # Early stopping (patience/min_delta): if patience is not None, training stops
-    # once `patience` CONSECUTIVE validated epochs pass without a SIGNIFICANT drop in
-    # val_loss. "Significant" is RELATIVE: val_loss must beat the running best by more
-    # than min_delta as a fraction (min_delta=1e-3 -> must improve by >0.1%). Relative
-    # (not absolute) because val_loss magnitude varies wildly across modes -- the KL
-    # term makes fully-Bayesian val_loss orders larger than the frequentist one -- so a
-    # single absolute threshold would be meaningless. patience=None -> never stop early
-    # (runs the full `epochs`), preserving the original behaviour. Only validated
-    # epochs count toward patience (matters when val_every > 1). The best checkpoint is
-    # already saved whenever val_loss improves, so stopping early never loses the best
-    # model.
+    # Early stopping (PLATEAU + DIVERGENCE): if patience is not None, training stops
+    # when val_loss has essentially STOPPED CHANGING -- |relative change vs the previous
+    # validated epoch| < min_delta -- for `patience` consecutive validated epochs. This
+    # is convergence detection, NOT "no improvement": a still-improving OR a worsening
+    # val_loss is not a plateau, so neither triggers a stop (7 -> 10 is a big change, so
+    # it does NOT count). Relative (not absolute) change because val_loss magnitude
+    # varies wildly across modes -- the KL term makes fully-Bayesian val_loss orders
+    # larger than the frequentist one. Because a merely-worsening loss won't stop it, a
+    # separate DIVERGENCE guard stops any run whose val_loss stays > diverge_factor x the
+    # best-so-far for `patience` evals, so a blowing-up run still ends instead of running
+    # to `epochs`. patience=None -> never stop early (runs the full `epochs`). Only
+    # validated epochs count (matters when val_every > 1). The best checkpoint is saved
+    # whenever val_loss improves, so stopping early never loses the best model.
     min_val_loss = np.inf
     best_acc = 0
     best_f1 = 0
     pretrained_prior = _has_pretrained_prior(model)
-    if (best_path is not None) and (os.path.exists(best_path)):
+    # resume_path (full training state: model+optimizer+epoch) takes precedence over the
+    # best_path warm-start, so skip the warm-start when a resume checkpoint exists.
+    _resuming = (resume_path is not None) and os.path.exists(resume_path)
+    if (not _resuming) and (best_path is not None) and (os.path.exists(best_path)):
         print(f"[INFO] Loading best model stored at {best_path}")
         if inplace:
             model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
@@ -451,17 +457,46 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     # per-epoch history for later training/validation curve plots
     history = {"epoch": [], "train_loss": [], "train_acc": [],
                "val_loss": [], "val_acc": [], "val_f1": []}
+    import json as _json   # for incremental (per-epoch) history persistence below
 
     startTime = time.time()
 
-    # Early-stopping state: es_best is the best val_loss that has "reset" the patience
-    # counter; es_wait counts consecutive validated epochs since the last significant
-    # improvement. Seeded from any loaded-checkpoint loss (min_val_loss).
-    es_best = min_val_loss
-    es_wait = 0
+    # Early-stopping state. plateau_wait counts consecutive validated epochs whose
+    # val_loss barely changed (converged); diverge_wait counts consecutive epochs whose
+    # val_loss sits far above the best (blowing up). prev_val_loss is the previous
+    # validated epoch's loss, for the epoch-to-epoch change.
+    prev_val_loss = None
+    plateau_wait = 0
+    diverge_wait = 0
     stop_early = False
 
-    for e in range(0, epochs):
+    # Resume: reload full training state so a restarted run continues from where it
+    # stopped instead of retraining. epoch = number of COMPLETED epochs -> the loop
+    # picks up at start_epoch. If already at/over `epochs`, the loop body never runs.
+    start_epoch = 0
+    if _resuming:
+        try:
+            _ck = torch.load(resume_path, map_location=device, weights_only=False)
+        except TypeError:
+            _ck = torch.load(resume_path, map_location=device)
+        model.load_state_dict(_ck["model"]); model.to(device)
+        opt.load_state_dict(_ck["optimizer"])
+        try:
+            scaler.load_state_dict(_ck["scaler"])
+        except Exception:
+            pass
+        start_epoch   = _ck["epoch"]
+        min_val_loss  = _ck["min_val_loss"]; best_acc = _ck["best_acc"]; best_f1 = _ck["best_f1"]
+        prev_val_loss = _ck["prev_val_loss"]; plateau_wait = _ck["plateau_wait"]; diverge_wait = _ck["diverge_wait"]
+        history       = _ck["history"]
+        if _ck.get("stop_early"):        # crashed right after an early stop -> already finished
+            start_epoch = epochs
+        print(f"[RESUME] loaded epoch {start_epoch}/{epochs} from {resume_path} "
+              f"(best val_loss so far {min_val_loss:.6f})")
+        if start_epoch >= epochs:
+            print(f"[RESUME] already trained {start_epoch} >= {epochs} epochs -> nothing to do")
+
+    for e in range(start_epoch, epochs):
         print("")
         print(f"[PROGRESS] EPOCH {e+1}")
         model.train()
@@ -526,21 +561,34 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 best_f1 = val_f1
                 if best_path is not None:
                     save_net(model, best_path)
-            # Early stopping: did this validated epoch improve val_loss by more than
-            # min_delta (relative)? If yes, reset the patience counter; else advance it,
-            # and stop once it reaches `patience`.
+            # Early stopping on val_loss CHANGE, not "no improvement" -- so a worsening
+            # loss (e.g. 7 -> 10) does NOT count as converged and won't stop training.
             if patience is not None:
-                if val_loss < es_best * (1.0 - min_delta):
-                    es_best = val_loss
-                    es_wait = 0
+                # (1) plateau: |relative change vs previous validated epoch| < min_delta
+                if prev_val_loss is not None:
+                    rel_change = abs(val_loss - prev_val_loss) / max(abs(prev_val_loss), 1e-12)
+                    if rel_change < min_delta:
+                        plateau_wait += 1
+                        print(f"[EARLYSTOP] val_loss plateau |Δ|={rel_change:.2%} < "
+                              f"{min_delta:.2%} ({plateau_wait}/{patience}); this={val_loss:.6f}")
+                    else:
+                        plateau_wait = 0
+                # (2) divergence: val_loss stuck far above the best -> not recovering
+                if val_loss > diverge_factor * min_val_loss:
+                    diverge_wait += 1
+                    print(f"[EARLYSTOP] val_loss {val_loss:.6f} > {diverge_factor:g}x best "
+                          f"{min_val_loss:.6f} ({diverge_wait}/{patience})")
                 else:
-                    es_wait += 1
-                    print(f"[EARLYSTOP] no significant val_loss improvement "
-                          f"({es_wait}/{patience}); best={es_best:.6f}, this={val_loss:.6f}")
-                    if es_wait >= patience:
-                        print(f"[EARLYSTOP] stopping at epoch {e + 1}: no >"
-                              f"{min_delta:.2%} val_loss improvement for {patience} evals")
-                        stop_early = True
+                    diverge_wait = 0
+                prev_val_loss = val_loss
+                if plateau_wait >= patience:
+                    print(f"[EARLYSTOP] stopping at epoch {e + 1}: val_loss plateaued "
+                          f"(<{min_delta:.2%} change) for {patience} evals")
+                    stop_early = True
+                elif diverge_wait >= patience:
+                    print(f"[EARLYSTOP] stopping at epoch {e + 1}: val_loss diverging "
+                          f"(> {diverge_factor:g}x best) for {patience} evals")
+                    stop_early = True
         # record per-epoch history (enables training/validation curve plots). On
         # skipped-validation epochs, store NaN so val arrays stay aligned with epochs.
         history["epoch"].append(e + 1)
@@ -556,6 +604,27 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
                 history["val_acc"].append(float("nan"))
                 history["val_f1"].append(float("nan"))
 
+        # Persist history EVERY epoch (atomic write) so a killed/crashed run keeps the
+        # curve up to the last completed epoch instead of losing all of it at the end.
+        if history_path is not None:
+            _tmp = f"{history_path}.tmp"
+            with open(_tmp, "w") as _hf:
+                _json.dump(history, _hf)
+            os.replace(_tmp, history_path)   # atomic swap -> no half-written file on crash
+
+        # Resume checkpoint: full training state, saved every ckpt_every epochs (and on
+        # the final / early-stop epoch). Atomic swap so a crash never leaves it corrupt.
+        # This is the LATEST model (for continuation); best_path still holds the best.
+        if resume_path is not None and (((e + 1) % ckpt_every == 0) or ((e + 1) == epochs) or stop_early):
+            _rb = {"epoch": e + 1, "model": model.state_dict(), "optimizer": opt.state_dict(),
+                   "scaler": scaler.state_dict(), "min_val_loss": min_val_loss,
+                   "best_acc": best_acc, "best_f1": best_f1, "prev_val_loss": prev_val_loss,
+                   "plateau_wait": plateau_wait, "diverge_wait": diverge_wait,
+                   "stop_early": stop_early, "history": history}
+            _rtmp = f"{resume_path}.tmp"
+            torch.save(_rb, _rtmp)
+            os.replace(_rtmp, resume_path)
+
         if stop_early:                 # patience exhausted -> end after logging this epoch
             break
 
@@ -566,7 +635,7 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     print(f"[INFO] total time taken to train the model: {endTime - startTime:.2f}s")
 
     if history_path is not None:
-        import json as _json
+        # history was already saved after every epoch (above); this is the final flush.
         with open(history_path, "w") as _f:
             _json.dump(history, _f)
         print(f"[INFO] saved training history to {history_path}")
@@ -1054,7 +1123,8 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
 def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_dir,
                         data_root, clahe_cache_root, val_per_class=50, num_classes=2,
                         train_prior="empirical", bn_prior_sigma=1.0, epochs=100,
-                        patience=10, min_delta=1e-3, size=224, device=None):
+                        patience=10, min_delta=1e-3, size=224, device=None,
+                        force_retrain=False, ckpt_every=1):
     """Top-level worker for run_modes_parallel: train ONE (mode, CLAHE) model to
     completion, then write its result. This is the final-training analogue of
     _select_hyper_worker -- module-level so 'spawn' children can pickle it by
@@ -1099,6 +1169,18 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     mode = int(mode_str)
     cla = (cla_str == "CLAHE")
     tag = f"{mode}_{cla_str}"
+    # Job-level resume: if this model already finished (trainres_{tag}.json exists),
+    # skip it entirely -- so re-running the grid only trains what's missing. Set
+    # force_retrain=True to redo it (also clears any stale resume checkpoint below).
+    _res_file = os.path.join(saved_dir, f"trainres_{tag}.json")
+    if os.path.exists(_res_file) and not force_retrain:
+        print(f"[WORKER] job={job} already done ({_res_file}) -> skipping", flush=True)
+        return
+    resume_path = os.path.join(saved_dir, f"resume_{tag}.pt")
+    if force_retrain:
+        for _p in (resume_path, os.path.join(saved_dir, f"best_{tag}")):
+            if os.path.exists(_p):
+                os.remove(_p)
     print(f"[WORKER] job={job} (mode={mode}, CLAHE={cla}) starting on {dev} "
           f"(num_workers={num_workers})", flush=True)
     start_time = time.time()
@@ -1143,13 +1225,16 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
         val_loader=val_loader, best_path=save_path, inplace=True, output=True,
         kl_portion=kl, val_iter=val_iter, prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma,
         patience=patience, min_delta=min_delta,
+        resume_path=resume_path, ckpt_every=ckpt_every,
         history_path=os.path.join(saved_dir, f"history_{tag}.json"))
 
     elapsed = time.time() - start_time
     res = {"mode": mode, "clahe": cla, "best_val_loss": float(best_val_loss),
            "best_acc": float(best_acc), "best_f1": float(best_f1), "seconds": elapsed}
-    with open(os.path.join(saved_dir, f"trainres_{tag}.json"), "w") as _rf:
+    with open(_res_file, "w") as _rf:
         json.dump(res, _rf, indent=2)
+    if os.path.exists(resume_path):      # job complete -> resume checkpoint no longer needed
+        os.remove(resume_path)
     print(f"[WORKER] job={job} done in {elapsed:.1f}s | "
           f"val_loss={best_val_loss:.4f} acc={best_acc:.4f} f1={best_f1:.4f}", flush=True)
 
@@ -1157,7 +1242,8 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
 def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir,
                      data_root, clahe_cache_root, sweep_clahe=False, val_per_class=50,
                      num_classes=2, train_prior="empirical", bn_prior_sigma=1.0,
-                     epochs=15, mc_samples=20, size=224, device=None):
+                     epochs=15, mc_samples=20, size=224, device=None,
+                     force=False, ckpt_every=1):
     """Top-level worker for the KL-portion sensitivity sweep: train ONE (mode, kl)
     job -- holding the mode's BO-selected opt/batch/lr fixed and overriding only
     kl_portion -- then measure calibration + posterior collapse and write the
@@ -1199,6 +1285,14 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
     mode_str, kl_str = job.split("_kl")        # "4_kl0.001" -> ("4", "0.001")
     mode = int(mode_str)
     kl = float(kl_str)
+    # Job-level resume: skip if this (mode, kl) already finished (klres_{job}.json).
+    _res_file = os.path.join(results_dir, f"klres_{job}.json")
+    if os.path.exists(_res_file) and not force:
+        print(f"[WORKER] job={job} already done ({_res_file}) -> skipping", flush=True)
+        return
+    resume_path = os.path.join(results_dir, f"resume_{job}.pt")   # epoch-level resume
+    if force and os.path.exists(resume_path):
+        os.remove(resume_path)
     print(f"[WORKER] job={job} (mode={mode}, kl={kl:g}) starting on {dev} "
           f"(num_workers={num_workers})", flush=True)
     start_time = time.time()
@@ -1238,7 +1332,8 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
         optimizer=opt, train_loader=train_loader, num_classes=num_classes,
         val_loader=val_loader, best_path=None, inplace=True, output=True,
         kl_portion=kl, val_iter=val_iter, prior_sigma=train_prior,
-        bn_prior_sigma=bn_prior_sigma, patience=None)
+        bn_prior_sigma=bn_prior_sigma, patience=None,
+        resume_path=resume_path, ckpt_every=ckpt_every)
 
     psig = _mean_post_sigma(model)
     diverged = (not _np.isfinite(val_loss)) or (not _np.isfinite(psig))
@@ -1255,8 +1350,12 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
     rec = {"mode": mode, "kl_portion": kl, "val_loss": float(val_loss), "acc": acc,
            "f1": f1, "ece": ece, "pred_entropy": ent, "post_sigma": psig,
            "diverged": bool(diverged), "seconds": time.time() - start_time}
-    with open(os.path.join(results_dir, f"klres_{job}.json"), "w") as _rf:
+    _rtmp = f"{_res_file}.tmp"
+    with open(_rtmp, "w") as _rf:
         json.dump(rec, _rf, indent=2)
+    os.replace(_rtmp, _res_file)                 # atomic -> aggregation never reads a half file
+    if os.path.exists(resume_path):              # job complete -> resume checkpoint no longer needed
+        os.remove(resume_path)
     print(f"[WORKER] job={job} done | acc={acc:.4f} f1={f1:.4f} ece={ece:.4f} "
           f"post_sigma={psig:.4f} entropy={ent:.4f}"
           + ("  <-- DIVERGED" if diverged else ""), flush=True)
