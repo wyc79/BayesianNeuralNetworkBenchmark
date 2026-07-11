@@ -11,17 +11,57 @@ Everything below is from mode 3, 3 seeds, on the Kermany training subset.
 
 ## Summary of the finding
 
-> **Bayesianizing convolutional layers breaks BatchNorm at inference.** BatchNorm's running statistics
-> are a *function of the weights*. Under a weight posterior there is no single correct value for them,
-> so no stored statistic — however recalibrated — can be right. During training BatchNorm hides this by
-> renormalizing per batch, so training metrics look healthy; at inference the model collapses into a
-> confident single-class predictor. **Last-layer Bayesianization is immune by construction, because the
-> backbone stays deterministic.**
+> **Most — but not all — of the apparent penalty for Bayesianizing a convolutional backbone is an
+> inference artifact.**
 >
-> **Therefore: "partial-Bayesian outperforms fully-Bayesian" is a BatchNorm artifact, not a finding
-> about Bayesian inference.** Mode 1 wins because it is the only variant BatchNorm cannot break.
+> BatchNorm's running statistics are a *function of the weights*. Under a weight posterior there is no
+> single correct value for them, so the statistics stored during training describe no network that
+> exists at inference. During training this is invisible: BatchNorm renormalises using each batch's own
+> statistics and silently absorbs the weight noise. At inference the model collapses into a confident
+> single-class predictor.
+>
+> **The decomposition (mode 3 vs mode 0, measured):**
+>
+> | | accuracy |
+> |---|---|
+> | mode 0 (deterministic backbone) | **0.920** |
+> | mode 3 (Bayesian backbone), **stored BN statistics** — what we did | **0.500** |
+> | mode 3, **per-sample BN statistics** — corrected inference | **0.800** |
+>
+> ```
+>   apparent penalty   0.920 -> 0.500   = -0.42
+>   = real penalty     0.920 -> 0.800   = -0.12   (29%)
+>   + inference bug    0.800 -> 0.500   = -0.30   (71%)
+> ```
+>
+> **~71% of the reported penalty is a bug. ~29% is real.** Bayesianizing the backbone does cost
+> something — but the catastrophic collapse we reported (and that the literature commonly reports) is
+> substantially an artifact of invalid inference.
+>
+> **Last-layer Bayesianization is immune by construction** — it leaves the backbone deterministic, so
+> BatchNorm's statistics stay valid. That is why it appears to win by a wide margin when the true
+> margin is small. **The submitted headline overstates the effect by roughly 3.5x and must be
+> withdrawn**, even though a reduced version of the ordering may survive re-measurement.
 
----
+### What the GroupNorm control did and did NOT show
+
+We ran GroupNorm (which has no running statistics) as a control, expecting the gap to vanish by
+construction. **It did not** — `gn_mode3` also collapsed to 0.500.
+
+**But the control is confounded and does not license the opposite conclusion either.** Swapping
+BatchNorm for GroupNorm in a **BatchNorm-pretrained** ResNet-50 costs 0.225 on the deterministic model
+alone (`bn_mode0` 0.920 -> `gn_mode0` 0.695) under a short fine-tuning schedule. The GroupNorm baseline
+never recovers, so `gn_mode3 = 0.500` cannot separate "GroupNorm cannot compensate for weight noise"
+from "the GroupNorm backbone was already weak and the noise pushed it under."
+
+**Consequence: do not claim BatchNorm is the *whole* mechanism.** The defensible claim is the
+decomposition above, which does not depend on the GroupNorm result at all. A valid control would
+require training GroupNorm to parity with BatchNorm on mode 0 first (full data, longer schedule); we
+have chosen not to run it, and this is stated as a limitation.
+
+> **This file covers the headline mechanism only.** The complete list of everything found in the audit —
+> 19 code defects, 10 manuscript errors, 8 statistical issues, 5 retracted hypotheses, 7 harness bugs,
+> 6 open questions — is in **`05_FINDINGS_REGISTER.md`**. Several items there are not repeated here.
 
 ## The evidence
 
@@ -107,8 +147,9 @@ to confirm.
 ### 8. Mode 1 is immune — and that is the whole story
 
 Mode 1's backbone is deterministic, so BatchNorm sees a stable activation distribution and its running
-statistics are valid. Modes 2/3/4 sample the backbone, and BatchNorm breaks. **This explains the entire
-submitted Table 2** — every prior setting, both CLAHE arms, every hyperparameter.
+statistics are valid. Modes 2/3/4 sample the backbone, and BatchNorm breaks. **This accounts for the bulk of the submitted Table 2** — every prior setting, both CLAHE arms, every
+hyperparameter. It does not account for all of it: a real ~0.12 penalty for a Bayesian backbone
+remains after inference is corrected.
 
 ---
 
