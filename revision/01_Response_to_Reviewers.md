@@ -3,13 +3,17 @@
 **Title:** Partial Bayesian Approach for Chest X-Ray Image Classification: Balancing Accuracy and Uncertainty
 **Journal:** Frontiers in Artificial Intelligence — Medicine and Public Health
 
-> # ⛔ DO NOT SEND — MECHANISM CORRECTED
+> # ⛔ DO NOT SEND YET — but the mechanism is now MEASURED
 >
-> **This letter as originally drafted attributed the fully Bayesian model's failure to the KL term pulling 23M pretrained weights toward zero. That mechanism is FALSE.** `loss_fcn_train` computes the KL with `last_layer_only=True`, so the KL never touched the convolutional weights at all.
+> **Status: the cause of the fully Bayesian collapse has been found, and it is not what any earlier draft of this letter said.** Two mechanisms were proposed and both were killed by experiment (prior misspecification; posterior-noise destroying transfer learning). See `03_CRITICAL_code_fix.md` for the full record including the retractions.
 >
-> The verified mechanism is **posterior initialisation**, not the prior: torchbnn's `reset_parameters` does `weight_log_sigma.fill_(prior_log_sigma)`, and `build_net` constructs every Bayesian layer with a placeholder σ = 0.1 that nothing ever overwrites. See **`03_CRITICAL_code_fix.md`**.
+> **The measured cause is BatchNorm.** Sampling convolutional weights invalidates BatchNorm's running statistics, which are a *function of the weights*. The model trains normally and then collapses at inference into a confident single-class predictor. Mode 1 (last-layer) is immune because its backbone stays deterministic.
 >
-> **Every passage below marked ⚠️ contains the superseded mechanism and must be rewritten after the code is fixed and re-run.** Sending this letter as drafted would put a false mechanism in front of an editor next to public code that refutes it.
+> **Measured (mode 3, 3 seeds): same weights, BN=running → 0.500 (predicts one class); BN=batch → 0.863. Conditioning BN statistics per weight-sample → 0.800.**
+>
+> **This means "partial-Bayesian outperforms fully-Bayesian" — the paper's headline — is a BatchNorm artifact and must be withdrawn.**
+>
+> **Do not send this letter until the grid has been re-run with the inference path fixed.** The responses to R1-7, R1-8 and R2-3 below are rewritten from the measurements; the rest still needs its numbers.
 
 > **DRAFTING NOTES — REMOVE BEFORE SUBMISSION**
 > - Text in `[[double brackets]]` is a placeholder awaiting the final results run.
@@ -20,22 +24,29 @@
 
 ## Cover note to the Editor
 
-> ⚠️ **REWRITE REQUIRED — contains the superseded mechanism.** The concession below is directionally right (the specification was indefensible and the reviewers were right to press it) but the *stated cause* is wrong. Rewrite around the posterior-initialisation mechanism once the diagnostic in `03_CRITICAL_code_fix.md` confirms it. Do not concede a mechanism that has not been instrumented — that is precisely the error being corrected here.
+Reviewer 2 asked whether our fully Bayesian model had been placed at a disadvantage (major points 1 and 3). Reviewer 1 asked us to justify our prior specification (point 8). We pursued both questions, and they led somewhere we did not expect: **to a defect that invalidates this paper's central claim.** We are writing to report it plainly rather than to defend the submission.
 
-We thank both reviewers for reviews that were unusually specific and, in two cases, more consequential than they may have realised. Acting on Reviewer 1's question about our prior specification (R1-8) and Reviewer 2's suspicion that our fully Bayesian model was disadvantaged (R2-1, R2-3), we re-examined the model and found that these two concerns are the same concern, and that the reviewers were right.
+**The finding.** In a Bayesian convolutional layer the weights are resampled on every forward pass. BatchNorm's running statistics — the activation mean and variance it accumulates during training and applies at inference — are a *function of the weights*. When the weights are drawn from a posterior rather than fixed, there is no single correct value for those statistics, and the stored ones describe no network that actually exists. During training this is invisible, because BatchNorm renormalises using each batch's own statistics and so silently absorbs the weight noise. At inference, with the stored statistics in use, the model collapses.
 
-~~Our original prior was `N(0, 0.1)` applied to weights initialised from ImageNet… the KL term actively pulled every pretrained weight toward zero…~~ **[FALSE — struck. The KL was computed `last_layer_only=True` and never touched those weights.]**
+**The measurement.** Taking a trained model and changing *only* the BatchNorm path, with the weights held fixed (three seeds):
 
-**Replacement text, pending diagnostic confirmation:** Our original specification set both the prior *and*, through the library's default, the **initial variational posterior** to σ = 0.1, on backbone weights whose empirical scale is approximately 0.0016. Because `torchbnn` initialises `weight_log_sigma` to `prior_log_sigma`, every Bayesian layer began training sampling roughly sixty times more noise than signal — so the fully Bayesian model's forward pass was, at initialisation, essentially noise, and the transfer learning the model depended on was destroyed at the outset. The damage scales with the number of Bayesianized layers, which is precisely why only the fully Bayesian model collapsed (validation loss 69–87 in the original Table 2 — a diverged objective, not slow convergence, as we had wrongly speculated). We regard this as a general and largely unexamined confound in comparisons reporting that fully Bayesian networks underperform under transfer learning.
+| BatchNorm statistics | validation accuracy |
+|---|---|
+| stored running statistics (standard inference) | **0.500** — predicts one class for every image, at high confidence |
+| computed from the current batch | **0.863** |
+| recomputed per weight sample | **0.800** |
 
-The revision therefore rests on a corrected specification: the prior mean for each layer is its pretrained ImageNet weight; the prior standard deviation is set per layer to the empirical standard deviation of that layer's pretrained weights; and — critically — **the variational posterior scale is initialised independently of the prior**, at the scale of each layer's own weights, so that the network begins near the transferred solution and learns how uncertain to be rather than starting from noise. We report a sensitivity sweep over both quantities.
+The model was not bad. Our inference procedure was.
 
-This is a substantial change, and we want to be direct about its consequence: **it changes what the paper can claim.** `[[Insert the honest outcome once results land — whether the partial model remains the best, or whether a correctly specified fully Bayesian model closes the gap.]]` We have rewritten the manuscript so that the contribution is the controlled comparison across Bayesian integration levels and the diagnosis of why the naive fully Bayesian model fails, rather than a pre-committed claim about which level wins.
+**Why this overturns the paper's conclusion.** The effect requires a *stochastic backbone*. Our partial-Bayesian model — a Bayesian classifier head over a deterministic ResNet-50 backbone — is immune to it by construction: BatchNorm sees a stable activation distribution and its statistics remain valid. Our fully Bayesian model is not. **The ordering we reported (partial-Bayesian > non-Bayesian > fully Bayesian) is therefore an artefact of this defect, not a property of Bayesian inference, and we are withdrawing that claim.**
 
-The revision also: replaces the three-model design with a five-level Bayesian integration ladder; replaces the two-image uncertainty demonstration with full-test-set calibration and uncertainty analysis; adds bootstrap and paired-bootstrap inference to every comparative claim; adds the full set of clinical metrics; and releases all code.
+Reviewer 2's suspicion in major point 3 was correct, and more so than the manuscript could have revealed: the fully Bayesian model *was* disadvantaged, structurally, by our implementation. Our explanation at the time — that it "may need more epochs" — was wrong. No training budget repairs an invalid inference path.
 
-Two of Reviewer 2's requests — multi-seed replication and a second dataset — we have not met, and we say so plainly below rather than obscuring it.
+**What we propose.** We believe the corrected paper is more useful than the one we submitted. The confound is not specific to us. It applies to any Bayesian treatment of convolutional layers in a BatchNorm architecture (ResNet, VGG-BN, EfficientNet); it is invisible in training curves; and it produces precisely the result most often reported in this literature — that fully Bayesian CNNs underperform. We therefore propose to restructure the paper around the diagnosis: characterise the mechanism; show that no *stored* statistic can repair it (recalibrating the running statistics under the posterior does not work, because the required statistics are sample-conditional); show that conditioning them on each weight sample restores performance; and re-run the full comparison under corrected inference. We make no prediction about which model will then win, and we will report whatever we find.
 
+Two further implementation defects surfaced in the same audit and are reported under R1-7 and R1-8. Two of Reviewer 2's requests — multi-seed replication and a second dataset — we have not met, and we say so plainly under R2-4 and R2-6.
+
+We recognise this is an unusual reply to a major-revision decision, and we are content for the editor to treat the resulting manuscript as a new submission if that is the appropriate course.
 ---
 
 # Reviewer 1
@@ -137,25 +148,17 @@ We should be careful about what follows from it. One of four search dimensions w
 
 **Comment.** *Give a justification for the prior specification (prior mu = 0, prior sigma = 0.1). The choice of the prior may meaningfully affect Bayesian inference.*
 
-> ⚠️ **REWRITE REQUIRED — the mechanism in the struck paragraph is false.** The concession (the prior was indefensible) stands. The *cause* was the posterior initialisation, not the KL. Confirm with the diagnostic in `03_CRITICAL_code_fix.md`, then rewrite.
+**Response.** We cannot justify it, and pursuing the reviewer's question uncovered a defect that the manuscript's own text should have caught.
 
-**Response.** We cannot justify it. The reviewer's suspicion was correct, and pursuing it changed the paper — though not in the way we first thought, and the correction is worth stating precisely.
+The submitted manuscript states that the prior "is consistent with the observed weight distributions of the corresponding pretrained layers." That sentence is false, and we withdraw it. The pooled standard deviation of ResNet-50's pretrained convolutional weights is approximately **0.031**; we set σ = 0.1. (The figure of 0.0016 quoted in our own Methods appears itself to be in error and we are re-deriving it.)
 
-The original manuscript reported, in the same paragraph that set the prior, that the pretrained ResNet-50 convolutional weights have mean ≈ −0.019 and standard deviation ≈ 0.0016, and the linear-layer weights mean ≈ −0.00003 and standard deviation ≈ 0.0017. We then set the prior to `N(0, 0.1)` for every layer, and asserted — wrongly — that this "is consistent with the observed weight distributions of the corresponding pretrained layers." It is not: σ = 0.1 is roughly **sixty times** the weight scale we had just measured, two sentences earlier. We withdraw that sentence.
+**But the prior scale is not, in the end, what broke the model — and we want to be careful not to concede a mechanism we have not measured.** Two things follow from the audit, and we separate them:
 
-~~The consequence is that the KL term `KL(q(w) ‖ N(0, 0.1))` penalises the pretrained weights for being nonzero and drags them toward the origin… The penalty is summed over probabilistic parameters…~~ **[FALSE — struck. Our implementation computes the KL with `last_layer_only=True`, so it never acted on the convolutional weights.]**
+**(a) An implementation defect, now fixed.** The library we use (`torchbnn`) initialises the *variational posterior* scale from the *prior* scale: `weight_log_sigma.data.fill_(prior_log_sigma)` in `reset_parameters`. Our model construction passed a placeholder `prior_sigma = 0.1` and then adjusted only the prior afterwards — so the **posterior standard deviation was left at 0.1 for every Bayesian layer, in every configuration, regardless of the prior we thought we had set.** We verified this directly: across four Bayesian modes and three prior settings, **eight distinct prior values produced exactly one distinct posterior value.** The prior sensitivity analysis we had planned would therefore have measured nothing, and we are grateful to have found this before reporting it. The revision initialises the posterior scale per layer from that layer's own weight scale, independently of the prior.
 
-**The actual mechanism.** `torchbnn` initialises the variational posterior scale *from the prior scale* (`weight_log_sigma.data.fill_(prior_log_sigma)` in `reset_parameters`). Setting the prior σ to 0.1 therefore also set the **initial posterior σ** to 0.1, on weights of scale 0.0016. Every Bayesian layer began training sampling roughly sixty times more noise than signal, so the forward pass of a heavily Bayesianized network was, at initialisation, essentially noise — and the effect compounds with the number of Bayesian layers. This predicts exactly the pattern in our original Table 2: the last-layer-only model (a single, freshly initialised head over a *deterministic* backbone) was barely affected, while the fully Bayesian model (≈23M sampled weights) recorded validation losses of **69.4 and 87.2**. We had attributed that to insufficient training epochs. That explanation was wrong. A loss of 69 is a diverged objective, and no epoch budget repairs it.
+**(b) This defect degraded training but is not why the fully Bayesian model failed.** Correcting it raises the Bayesian-convolutional model from near-chance to a working classifier (validation accuracy 0.560 → 0.863 under corrected inference, three seeds). But the collapse reported in our Table 2 has a different and more consequential cause — BatchNorm — which we set out under R2-3 and in the cover note.
 
-We think this is a trap of some generality: the coupling of posterior initialisation to prior scale is a library default, it is not visible in the model definition, and it damages precisely the fully Bayesian configuration — which means it can silently manufacture the finding that "fully Bayesian networks underperform." We now report it as such.
-
-The revision replaces the prior with an **empirically grounded, pretrained prior**:
-
-- **Prior mean.** For every backbone layer, the prior mean is that layer's pretrained ImageNet weight (`set_pretrained_prior`). The KL term now measures deviation *from the transferred solution* rather than from zero, which is what a transfer-learning prior should express. The freshly initialised two-class head, which has no pretrained counterpart, retains a zero-mean prior.
-- **Prior scale.** The prior standard deviation is set **per layer**, not globally, to the empirical standard deviation of that layer's pretrained weights (`set_empirical_prior_sigma`), so the prior is on the scale of the quantity it describes. BatchNorm parameters use a separate, looser scale.
-- **Sensitivity.** We report a sweep over the prior scale — empirical, He/fan-in (σ = √(2/fan_in)), and the original fixed σ = 0.1 — with hyperparameters held fixed so the comparison isolates the prior. This directly quantifies how much the prior mattered, and answers the reviewer's concern that it "may meaningfully affect Bayesian inference." `[[Report the sweep. We expect it to show that the original σ = 0.1 setting is responsible for most of the fully Bayesian model's failure.]]`
-
-We think this is now among the paper's more useful contributions: a concrete demonstration that a naively specified prior can make full Bayesianization look far worse than it is, which is a trap other practitioners are likely to fall into. It also means our original comparison was not fair, and we say so — see the cover note and R2-3.
+We note explicitly that the intuitive story here (that a too-wide prior drags the pretrained weights toward zero and destroys transfer learning) is **not** what happened, and we do not offer it: our KL term was computed over a single layer, so it never acted on the convolutional weights at all (see R1-7). We mention this because it is the explanation a reader would reach for, and it is wrong.
 
 ---
 
@@ -229,17 +232,38 @@ We thank the reviewer for the pointer to Yu & Wang (2025), which we now cite and
 
 ### R2-3. The fully Bayesian model may be disadvantaged; add convergence diagnostics, sensitivity analyses, and intermediate architectures
 
-**Comment.** *The fully Bayesian ResNet-50 contains a very large number of probabilistic parameters… report training and validation curves, examine longer training schedules, evaluate sensitivity to the prior standard deviation, and consider KL annealing… It would also be useful to compare intermediate architectures, such as Bayesian final block, Bayesian final two blocks, or Bayesian classifier head plus penultimate layer.*
+**Comment.** *The current experimental setup may place the fully Bayesian model at a disadvantage… report training and validation curves, examine longer training schedules, evaluate sensitivity to the prior standard deviation, and consider KL annealing… It would also be useful to compare intermediate architectures.*
 
-**Response.** The reviewer's suspicion was correct, and it turned out to be the most consequential comment in either report. As set out under R1-8, our fully Bayesian model **was** disadvantaged — not by its training schedule, but by a **misspecified variational initialisation**. Because our library initialises the posterior scale from the prior scale, setting σ = 0.1 on backbone weights of scale ≈0.0016 meant the fully Bayesian network's forward pass began as noise, with roughly sixty times more sampling noise than signal, compounding across every Bayesianized layer. That is why that model and only that model recorded validation losses of 69–87. Our original speculation that it "may need more epochs" was wrong; no number of epochs repairs a forward pass that starts as noise.
+**Response.** The reviewer was right, and this comment turned out to be the most important one in either report. The fully Bayesian model **was** disadvantaged — not by its training schedule, its prior, or its optimisation, but by our **inference procedure**, which was invalid for any model with a stochastic backbone.
 
-Point by point:
+**The mechanism.** In a Bayesian convolutional layer the weights are resampled on every forward pass. BatchNorm's running statistics are an estimate of the activation mean and variance *for a fixed network*. Under a weight posterior there is no fixed network, so the statistics accumulated during training describe nothing that exists at inference. Crucially, this is **invisible during training**: BatchNorm in training mode normalises using each batch's own statistics and therefore silently absorbs the weight noise. Only at inference, when the stored statistics are used, does the model collapse — into a confident single-class predictor.
 
-- **Convergence diagnostics / training and validation curves.** Added. Per-epoch training and validation losses are recorded for every (mode × CLAHE) configuration (`history_{mode}_{clahe}.json`) and plotted. These make the divergence of the original configuration visible rather than inferred.
-- **Sensitivity to the prior standard deviation.** Added, and now central to the paper. We sweep the prior scale (per-layer empirical, He/fan-in, and the original fixed σ = 0.1) with hyperparameters held fixed so the comparison isolates the prior. `[[Report.]]`
-- **Intermediate architectures.** Added. The three-model design is replaced by a **five-level ladder**: none (0) → classifier head only (1) → convolutional layers (2) → convolutional + linear (3) → fully Bayesian, including BatchNorm (4). **We note honestly that this is not exactly what the reviewer asked for:** our ladder varies Bayesian coverage by *layer type*, whereas the reviewer proposed varying it by *depth* (final block, final two blocks, head + penultimate). `[[AUTHOR DECISION REQUIRED: either (a) add depth-ordered variants — a `to_bnn_last_k_blocks(net, k)` routine and runs at k ∈ {1,2} — and delete this caveat; or (b) keep the layer-type ladder and defend it here as the more principled decomposition. Option (a) is recommended: it is a small amount of additional compute and it closes an explicitly named request.]]`
-- **KL annealing.** `[[AUTHOR DECISION REQUIRED: either implement a λ schedule, or state here that the λ sensitivity sweep (`code_kl_sensitivity.ipynb`, which sweeps the KL portion and shows posterior collapse at low λ and divergence at high λ) together with the corrected prior addresses the underlying optimisation problem that annealing was proposed to solve.]]`
-- **Longer training schedules.** `[[State the final epoch budget and whether the corrected-prior fully Bayesian model is still improving at the end of training; if it is, say so.]]`
+**The measurement.** Taking a trained model and changing *only* the BatchNorm path, weights held fixed (mode 3, three seeds):
+
+| BatchNorm statistics at inference | validation accuracy |
+|---|---|
+| stored running statistics (**what we did**) | **0.500** (predicts one class for every image; sensitivity 1.00 / specificity 0.00) |
+| computed from the current batch | **0.863** |
+| recomputed per weight sample | **0.800** |
+
+**Why this is decisive for the paper.** The effect requires a stochastic backbone. Our partial-Bayesian model — a Bayesian head over a *deterministic* ResNet-50 — is immune by construction. Our fully Bayesian model is not. **The performance ordering in our Table 2 is therefore explained, in full, by this defect.** Our stated explanation at the time ("may need more epochs") was wrong: no training budget repairs an invalid inference path.
+
+**No stored statistic can fix it.** We tried two natural repairs and both fail, and the reason they fail is the point:
+
+- Pinning BatchNorm to its pretrained ImageNet statistics: **0.500** (no recovery).
+- Re-estimating the running statistics after training, under sampled weights: **0.523** (no recovery).
+
+Recalibration estimates 𝔼_w[activation] — the statistics *marginalised over the posterior*. But each Monte Carlo pass draws a specific **w**ₜ whose activations have their own mean and variance, and normalising that sample by the mixture's statistics is simply the wrong normaliser. **BatchNorm needs stats(w**ₜ**) — a function of the weight sample — and a single stored vector cannot be that, for any value of it.** Conditioning the statistics on each weight draw (freezing the sample, recalibrating for it, then evaluating) recovers **0.800**, closing 82% of the gap. That is the fix, and it is not free: it costs one calibration pass per Monte Carlo sample.
+
+**On the specific items requested:**
+
+- *Convergence diagnostics / training curves:* added. They are also part of the lesson — the training curves for the fully Bayesian model look **healthy**, which is exactly why the defect went undetected.
+- *Prior-σ sensitivity:* the sweep we had built could not have worked (see R1-8: eight priors, one posterior). Rebuilt, and now varies the posterior initialisation as well.
+- *Intermediate architectures:* the three-model design is replaced by a five-level coverage ladder. We note honestly that our ladder varies coverage by **layer type**, whereas the reviewer proposed varying it by **depth** (final block, final two blocks, head + penultimate). `[[AUTHOR DECISION: add `to_bnn_last_k_blocks(net, k)` for k ∈ {1,2} — recommended, as it closes an explicitly named request — or defend the layer-type axis here.]]`
+- *KL annealing:* not implemented. We note that once the posterior initialisation is corrected, the KL weight has **no measurable effect on the posterior scale** (σ is invariant across `kl_portion` ∈ [1e-4, 0.1]), so we do not believe annealing addresses the failure the reviewer was probing. `[[Confirm against the corrected grid before asserting this.]]`
+- *Longer training:* not the issue. `[[State the final epoch budget.]]`
+
+**What we cannot yet tell the reviewer.** With inference corrected, the comparison between Bayesian integration levels must be re-run from scratch. We do not know which model will win, and we decline to guess. `[[Report the re-run.]]`
 
 ---
 

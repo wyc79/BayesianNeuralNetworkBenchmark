@@ -1,185 +1,210 @@
-# CRITICAL — Read before the results run finishes
+# Findings — measured, and what to do about them
 
-Two defects in `codes/model_fcns.py` mean the current experiment does not measure what the revision claims it measures. Both are verified against the source, not inferred.
+**Supersedes the earlier version of this file entirely.** That version blamed the fully Bayesian
+collapse on prior misspecification (the KL "dragging 23M weights toward zero"). **That was wrong**, as
+were three other mechanisms proposed along the way. All were killed by experiment. This file records
+only what the diagnostic notebook (`codes/code_posterior_init.ipynb`) actually measured.
+
+Everything below is from mode 3, 3 seeds, on the Kermany training subset.
 
 ---
 
-## Defect 1 — The variational posterior is initialised to σ = 0.1 and never corrected
+## Summary of the finding
 
-**torchbnn ties the posterior scale to the prior scale at construction.** From the installed package source:
+> **Bayesianizing convolutional layers breaks BatchNorm at inference.** BatchNorm's running statistics
+> are a *function of the weights*. Under a weight posterior there is no single correct value for them,
+> so no stored statistic — however recalibrated — can be right. During training BatchNorm hides this by
+> renormalizing per batch, so training metrics look healthy; at inference the model collapses into a
+> confident single-class predictor. **Last-layer Bayesianization is immune by construction, because the
+> backbone stays deterministic.**
+>
+> **Therefore: "partial-Bayesian outperforms fully-Bayesian" is a BatchNorm artifact, not a finding
+> about Bayesian inference.** Mode 1 wins because it is the only variant BatchNorm cannot break.
+
+---
+
+## The evidence
+
+### 1. The posterior sigma is never initialized (`S1`)
+
+`torchbnn.reset_parameters` ties the posterior scale to the prior:
 
 ```python
-# torchbnn/modules/linear.py:55  and  torchbnn/modules/conv.py:84
+# torchbnn/modules/conv.py:84, linear.py:55
 self.weight_log_sigma.data.fill_(self.prior_log_sigma)
 ```
 
-**`build_net` always constructs with a placeholder σ of 0.1** (`model_fcns.py:53`):
+`build_net` constructs every Bayesian layer with a placeholder `prior_sigma = 0.1` (`model_fcns.py:53`,
+commented *"overwritten below"* — **it is not**). `set_empirical_prior_sigma` writes `m.prior_sigma` and
+`m.prior_log_sigma` only. **Grep the repo: `weight_log_sigma` is never assigned anywhere.**
 
-```python
-str_prior = isinstance(prior_sigma, str)
-ps = 0.1 if str_prior else prior_sigma   # placeholder std; overwritten below
-```
-
-**The comment is wrong — it is never overwritten.** `set_empirical_prior_sigma` (`:202`) and `set_fan_in_prior_sigma` (`:223`) write only `m.prior_sigma` and `m.prior_log_sigma`. Grep the repository: **`weight_log_sigma` is never assigned anywhere.** It is only read — in `kl_to_pretrained` (`:269`), in `_has_pretrained_prior` (`:653`), and in the `post_sigma` diagnostic (`:1280`).
-
-### Consequence
-
-`to_bnn*` copies the pretrained weights into `weight_mu`, whose empirical scale is **≈ 0.0016**. The posterior σ remains at **0.1**. Every forward pass therefore samples
+Measured, across 4 modes × 3 prior arms:
 
 ```
-w ~ N(0.0016-scale mean, 0.1)     →     signal-to-noise ≈ 1 : 60
+distinct PRIOR sigmas     : 8
+distinct POSTERIOR sigmas : 1     -> 0.1, always
 ```
 
-For modes 2/3/4 (~23M probabilistic weights) the forward pass at epoch 0 is **noise**. For mode 4, `bn_prior_sigma = 1.0` additionally puts σ = 1.0 noise on BatchNorm γ (init 1.0) and β (init 0.0).
+### 2. Therefore the prior-sigma sweep is a no-op (`S2`)
 
-Mode 1 escapes because its only Bayesian layer is the **freshly initialised** 2-class head (init scale 1/√2048 ≈ 0.022, ~4k parameters) sitting on a **deterministic** backbone — noisy, but recoverable, and the features feeding it are clean.
+`empirical`, `fan_in` and `0.1` are **identical in the forward pass**. The sweep cannot test its own
+hypothesis. **This invalidates the pending results run on its own, independently of everything else.**
 
-**This reproduces the observed pattern exactly**: modes 0/1 train fine; mode 4 records validation loss 69.4 / 87.2. It is not slow convergence, and it is not the prior mean.
+### 3. The KL covers one layer and is an unnormalized sum (`S3`)
 
-### This invalidates the planned prior sweep
+`loss_fcn_train` calls `kl_to_pretrained(..., last_layer_only=True)`, and that branch returns `last` —
+a **sum** over one layer's ~4096 parameters — not `kl_sum / n`. The KL is therefore ~4000× oversized
+and covers a single layer. The implemented objective is **not** an ELBO, and `kl_portion` does not mean
+the same thing across modes (which layer is "last" depends on module iteration order).
 
-The three arms — `"empirical"`, `"fan_in"`, `0.1` — **all pass through `ps = 0.1` and therefore initialise the posterior identically.** The only thing that differs between them is the prior target in the KL of a single layer (see Defect 2). For modes 2/3/4 the sweep is close to a no-op. It will very likely return a null result, from which one would wrongly conclude that the prior does not matter — having never varied the quantity that actually does the damage.
+### 4. `kl_portion` is inert for mode 0 (`S4`)
+
+`nn.KLDivLoss(log_softmax(pred), one_hot) == nn.NLLLoss(pred, y)` exactly (verified to 1e-12), so the
+deterministic objective collapses to `(1−λ)·NLL + λ·NLL ≡ NLL`. λ has no effect on mode 0.
+
+### 5. Fixing the posterior init + KL scope makes the model *learn*
+
+Judged on BN=batch accuracy — the only uncontaminated read, since BN=running is pinned at the
+degenerate floor for every arm:
+
+| arm | val acc (BN=batch) |
+|---|---|
+| `baseline` (current code) | **0.560** ± 0.062 |
+| `both` (posterior init + mean-reduced KL) | **0.863** ± 0.005 |
+
+### 6. BatchNorm then destroys it at inference
+
+Same weights. Only the BatchNorm path changes:
+
+| arm | BN=running | BN=batch | gap |
+|---|---|---|---|
+| `both` | **0.500** ± 0.000 | **0.863** ± 0.005 | **+0.363** |
+
+Under running statistics the model predicts **one class for every image** (`pred_pos` = 0.00 or 1.00;
+sensitivity 1.00 / specificity 0.00, or the reverse) at NLL 7–14 — confidently, uniformly wrong.
+
+### 7. No *stored* statistic can fix it — but a *sample-conditioned* one can
+
+| BN treatment | val acc |
+|---|---|
+| shared running stats (standard eval) | **0.500** |
+| `bn_freeze` — pinned to pretrained ImageNet stats | 0.500 |
+| `bn_recal` — running stats re-estimated under sampled weights | 0.523 |
+| **per-sample stats** (freeze `weight_eps`, recalibrate per draw, then eval) | **0.800** |
+| batch statistics (ceiling) | 0.863 |
+
+**Why recalibration fails and per-sample succeeds.** Recalibration estimates
+$\mathbb{E}_w[\text{activation}]$ — the statistics *marginalized over the posterior*. But each MC pass
+draws a specific $w_t$ whose activations have their own mean and variance. Normalizing sample $t$ by
+the *mixture's* statistics is the wrong normalizer. BatchNorm needs $\mathrm{stats}(w_t)$ — a **function
+of the weight sample** — and a single stored vector cannot be that, for any value of it. This is
+structural, not a tuning problem.
+
+Per-sample conditioning closes **82% of the gap** (0.300 of 0.363), on every seed, with only `T=8` and
+a single calibration pass. The residual is plausibly BN estimation noise; sweep `calib_batches` and `T`
+to confirm.
+
+### 8. Mode 1 is immune — and that is the whole story
+
+Mode 1's backbone is deterministic, so BatchNorm sees a stable activation distribution and its running
+statistics are valid. Modes 2/3/4 sample the backbone, and BatchNorm breaks. **This explains the entire
+submitted Table 2** — every prior setting, both CLAHE arms, every hyperparameter.
 
 ---
 
-## Defect 2 — The KL is computed over one layer, not the network
+## Mechanisms proposed and RETRACTED (recorded so they are not resurrected)
 
-`model_fcns.py:315-331`:
-
-```python
-bkl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=True)
-if bayes:
-    if _has_pretrained_prior(model):
-        kl = kl_to_pretrained(model, last_layer_only=True)   # ← one layer
-    else:
-        kl = bkl(model)                                       # ← one layer
-    loss = (1 - kl_portion) * nll(pred, y) + kl_portion * kl
-```
-
-`kl_to_pretrained`'s own docstring (`:257`) confirms it: *"last_layer_only here returns the last Bayesian layer's weight+bias KL."*
-
-### Consequences
-
-1. **The objective is not an ELBO.** It is `(1−λ)·NLL + λ·KL(one layer)`. The manuscript's Equation 3 and the response letter's "standard scaled ELBO" claim are both false as implemented.
-2. **λ is not comparable across modes.** *Which* layer is "last" depends on module iteration order and differs by mode, so the same λ means something different in each — and mode is the paper's independent variable.
-3. **The conv/linear posteriors receive no KL gradient at all.** Their σ is driven only by the NLL, which monotonically shrinks it (sampling noise hurts the fit). **Expect posterior collapse: σ → 0, mutual information / BALD → 0.** The Bayesian models would then be deterministic networks at 50× the inference cost — and §4.4 (uncertainty decomposition) and §4.5 (triage) would have nothing to report. This is the single biggest threat to the paper's clinical argument.
+| claim | why it died |
+|---|---|
+| "The KL drags 23M pretrained weights toward zero" | `last_layer_only=True` — the KL never touched them |
+| "Weight noise destroys transfer learning (SNR 1:60)" | corr(sampled, pretrained) = **0.30**, not ~0. And **mode 1 is the most corrupted per weight (corr 0.126) yet trains fine.** Per-weight SNR is not the discriminator |
+| "The data is 0.005% of the loss, so the model cannot learn" | **Adam is scale-invariant per parameter.** Conv layers receive only the NLL gradient, which Adam rescales to a full step regardless of the loss magnitude |
+| "Bayesian BatchNorm (σ=1.0 on γ) is the cause" | Mode 3 has **deterministic** BN and fails identically. It is the *running statistics*, not Bayesian γ |
 
 ---
 
-## Diagnostic — run this first (minutes, not hours)
+## What to do, in order
 
-Do not fix blind. `_kl_sweep_worker` already logs `post_sigma` (`:1279-1282`). Check the posterior scale at init and after training, for mode 4:
+**Nothing downstream is meaningful until step 1 is done.**
+
+### 1. Fix the inference path — FIRST
 
 ```python
-import torch, numpy as np
-from model_fcns import build_net
-
-for tag in ["empirical", "fan_in", 0.1]:
-    net, _ = build_net(bayesian=4, pretrained_prior=True, prior_sigma=tag)
-    mu    = torch.cat([m.weight_mu.detach().flatten()
-                       for m in net.modules() if hasattr(m, "weight_mu")])
-    sigma = torch.cat([m.weight_log_sigma.detach().exp().flatten()
-                       for m in net.modules() if hasattr(m, "weight_log_sigma")])
-    print(f"prior_sigma={tag!r:12}  |mu| median={mu.abs().median():.5f}   "
-          f"posterior sigma median={sigma.median():.5f}   SNR={mu.abs().median()/sigma.median():.4f}")
+def validate(model, val_loader, device, ...):
+    model.eval()          # <- BatchNorm uses RUNNING stats. The broken path.
 ```
 
-**Prediction, if the diagnosis is right:** posterior σ ≈ 0.1 in **all three** arms, SNR ≈ 0.016 in all three. That single line of output proves both that the bug is real and that the sweep is a no-op — before you spend GPU-hours on it.
+`validate()` is what **BO scores on** *and* what **checkpoint selection uses**. For modes 2/3/4 it has
+been scoring at the **chance floor all along**. Every checkpoint ever selected for those modes was
+selected on a broken metric, and BO optimized against a flat landscape — which is why mode 4 came back
+with `lr = 0.0917` and Adagrad. It was not finding a hyperparameter; it was wandering.
+
+Fix `validate()` and `mc_predict()` to use per-sample BN statistics (freeze `weight_eps` → recalibrate →
+evaluate → average over draws). **Until this is done, every number the pipeline produces for modes 2/3/4
+is the BatchNorm floor.**
+
+### 2. Fix the specification
+
+- **Posterior init**: add `set_posterior_sigma()` — initialize `weight_log_sigma` per layer from that
+  layer's own weight scale, independently of the prior. Give BatchNorm its **own small** σ (≈0.01);
+  `std(γ)` across channels (~0.5) measures channel variation, not uncertainty about each γ, and γ is
+  centred near 1.0.
+- **KL scope**: `kl_to_pretrained(model, reduction="mean", last_layer_only=False)`.
+- Fix the misleading `# overwritten below` comment on `model_fcns.py:53`.
+
+### 3. Redo the Bayesian optimization — but not before 1 and 2
+
+The old hyperparameters are unusable: they were selected against a mis-scaled KL, on a chance-level
+score, with a different search seed per mode.
+
+| dimension | what to do |
+|---|---|
+| `kl_portion`, **mode 0** | **Drop it.** Provably inert (S4). It burned 1 of 4 search dimensions on the *baseline only*, so at a fixed budget the baseline got a less efficient search than its competitors — a bias **toward our own original headline**. Search 3-D. |
+| `kl_portion`, **modes 1–4** | **Keep, but log-uniform and re-ranged.** The mean-reduced KL is ~4000× different in scale, so the old `Real[0,1] uniform` range is meaningless. Note: we measured that σ is invariant to `kl_portion`, but the KL *also* anchors μ to the pretrained weights — a real regularizer whose effect on clean accuracy is **not yet measured**. Do not drop it on current evidence. |
+| `posterior_init_scale` | **Do not search.** Fix at 1.0 and sweep it *separately* — that sweep becomes the prior/posterior sensitivity analysis R2 asked for, and unlike the current one it would actually vary something. |
+
+**Three further bugs in `select_hyper`:**
+
+1. `search_seed = random_state + bayesian` (`:995`) — each mode gets a **different** search seed, so
+   hyperparameter-search luck is confounded with the paper's independent variable. Use one seed.
+2. `random_split` is **unseeded** (`:946-967`) — every BO candidate is scored on different data, so the
+   GP surrogate is partly fitting split noise. Seed it.
+3. The score is F1 at the best-validation-loss epoch **on the same split used for early stopping** —
+   optimistically biased, and the bias differs by mode (more epochs to select from = more bias).
+
+Also: it is **repeated random 90/10 subsampling (Monte Carlo CV)**, not k-fold. Do not call it "k-fold"
+or "out-of-fold" in a paper whose code is public.
+
+### 4. Then retrain the grid, and expect the headline to change
+
+With the inference path fixed, modes 2/3/4 may become competitive. **"Partial beats full" should be
+treated as refuted until re-measured.** Draft headline-agnostic.
 
 ---
 
-## The fix
+## What this does to the paper
 
-### Fix 1 (required) — initialise the posterior independently of the prior
+The contribution is no longer "partial-Bayesian performs best." It is:
 
-Add to `model_fcns.py`:
+> **A specification-and-architecture confound that can manufacture the finding that fully Bayesian CNNs
+> underperform.** Sampling convolutional weights invalidates BatchNorm's running statistics; the model
+> trains normally and then collapses at inference, in proportion to how much of the backbone is
+> Bayesian. Last-layer Bayesianization is immune because it leaves the backbone deterministic. We
+> diagnose the mechanism, show that no stored statistic can repair it, and show that conditioning the
+> statistics on each weight sample restores performance.
 
-```python
-def set_posterior_sigma(net, scale=1.0, floor=1e-6):
-    """Initialise the variational posterior sigma per layer, independently of the prior.
+This is architecture-general (ResNet, VGG-BN, EfficientNet — any BatchNorm backbone), it is measured
+across seeds, it explains the submitted results mechanistically, and it is a direct answer to
+**R2 major #1 and #3** ("was the fully Bayesian model disadvantaged?" — *yes, structurally*).
 
-    torchbnn's reset_parameters does `weight_log_sigma.fill_(prior_log_sigma)`, so the
-    posterior scale is silently inherited from the prior at construction. On a pretrained
-    backbone (weight scale ~1e-3) with a naive prior sigma of 0.1, that means the forward
-    pass samples ~60x more noise than signal and transfer learning is destroyed -- in
-    proportion to how many layers are Bayesian. This decouples the two: the posterior starts
-    at `scale` x the layer's own weight scale, so the network begins near the pretrained
-    solution and *learns* how uncertain to be.
-    """
-    for m in net.modules():
-        if hasattr(m, "weight_log_sigma"):
-            s = max(m.weight_mu.detach().std().item() * scale, floor)
-            m.weight_log_sigma.data.fill_(math.log(s))
-            if hasattr(m, "bias_log_sigma") and m.bias_log_sigma is not None:
-                m.bias_log_sigma.data.fill_(math.log(s))
-    return net
-```
+It also means **the submitted conclusion must be withdrawn.** That is the honest outcome, and it is a
+better paper than the one under review.
 
-and call it in `build_net`, **after** the prior setters:
+### Remaining open questions worth one run each
 
-```python
-    if str_prior and bayesian in (1, 2, 3, 4):
-        if prior_sigma == "empirical":
-            net = set_empirical_prior_sigma(net)
-        elif prior_sigma == "fan_in":
-            net = set_fan_in_prior_sigma(net)
-        else:
-            raise ValueError(...)
-    net = set_posterior_sigma(net, scale=posterior_init_scale)   # ← ADD (new kwarg, default 1.0)
-    return net, weights
-```
-
-Also fix the misleading comment on line 53 (`# placeholder std; overwritten below` → it is not).
-
-> **Note on the reload path.** `weight_log_sigma` **is** a Parameter and therefore *is* in `state_dict`, so trained checkpoints reload correctly. But `prior_sigma` is a plain attribute and is **not** — which is why `load_net` must be passed the same `prior_sigma` argument. Keep that invariant.
-
-### Fix 2 (required for the ELBO claim) — make the KL cover the network
-
-```python
-kl = kl_to_pretrained(model, reduction="mean", last_layer_only=False)
-```
-
-`reduction="mean"` divides by the parameter count, so the term stays on a comparable scale across modes — which is what makes λ mean the same thing in every mode.
-
-**This invalidates the existing Bayesian-optimisation runs**, because λ now controls a different quantity. `code_select_resnet.ipynb` must be re-run. That is the real cost of this fix, and it is unavoidable: the alternative is publishing an objective the paper misdescribes, alongside the code that shows it.
-
-### Fix 3 (recommended) — make the ladder a real ladder
-
-Per the parameter counts, modes 2/3/4 are all ≈23M and differ by <1% (Linear ≈4k, BatchNorm ≈53k). The "five-level ladder" has **two rungs**: ~0.02% and ~100%. It cannot answer "how much Bayesian coverage is needed," and Reviewer 2 asked for depth-ordered intermediates precisely because they *interpolate*. Add:
-
-```python
-def to_bnn_last_k_blocks(net, k, ...):
-    """Bayesianize only the final k residual blocks (layer4, layer4+layer3, ...),
-    giving a genuinely graded coverage axis between the head and the full network."""
-```
-
-Run k ∈ {1, 2}. This is what turns "we did something adjacent to what R2 asked" into "we did what R2 asked."
-
----
-
-## Revised understanding of what the paper is about
-
-The invariant contribution is **not** "we picked a bad prior" — that is a hyperparameter footnote, and it is also not what happened. It is:
-
-> **Specification, not Bayes, determines whether a Bayesian ResNet trains.** The specification that matters is the *variational posterior's initial scale relative to the pretrained weight scale* — a quantity that popular libraries silently tie to the prior. A default that looks innocuous (σ = 0.1) puts 60× more noise than signal on a pretrained backbone and destroys transfer learning in proportion to Bayesian coverage. This is a plausible and largely unexamined confound in published comparisons reporting that fully Bayesian networks underperform.
-
-That claim is true regardless of which mode ultimately wins, it is demonstrable with a diagnostic you have already written, it is more transferable than an observation about prior scale, and it is a direct, mechanistic answer to R2-3's suspicion that the fully Bayesian model was disadvantaged. **It should be the paper's load-bearing contribution, and the model ranking should be the thing you hedge — not the reverse.**
-
----
-
-## Also flagged (verified, lower severity)
-
-| # | Finding | Where |
-|---|---|---|
-| 1 | **The manuscript states a falsehood.** "The priors … were initialized with prior mu=0 and prior sigma=0.1. **This initialization is consistent with the observed weight distributions of the corresponding pretrained layers.**" It is not: σ = 0.1 versus an observed weight sd of 0.0016. R1-8 asked for justification, and the justification given is factually wrong. This must be corrected regardless of everything else. | `BayesianFrontier.pdf` §Model Structures |
-| 2 | **`select_hyper` is not k-fold CV.** It does repeated random 90/10 `random_split` per iteration — Monte Carlo CV, unseeded, no disjointness. Do not call it "k-fold" or "out-of-fold" in a paper with public code. Worse: the BO score is the F1 at the best-val-loss epoch **on the same split used for early stopping**, so it is optimistically biased; and because the split is unseeded, each BO candidate is scored on different data, so the GP surrogate is partly fitting split noise. | `:946-967` |
-| 3 | **Each mode gets a different BO seed** (`search_seed = random_state + bayesian`), so hyperparameter-search luck is confounded with the paper's independent variable. This is a training-run variance source sitting directly on the main axis — and it is an argument *for* running seeds, not against. | `:995` |
-| 4 | **`kl_portion` is inert for mode 0** (verified: KLDivLoss with a one-hot target ≡ NLL). This is correct as previously reported. But the response letter's rider "this did not bias the results" is **not supported**: one of four BO search dimensions was dead for the baseline only, so at a fixed 25-iteration budget the baseline's search was less efficient than its competitors'. Plausible direction: an **under-tuned frequentist baseline** — i.e. bias *toward* the paper's original headline. Re-run mode 0's search over the three live dimensions; it is one cheap BO run and it converts a liability into a credibility asset. | `:315-331`, `:995` |
-| 5 | **No cheap-UQ baseline.** Neither reviewer caught this, and it is the biggest hole in the paper. If a **temperature-scaled** deterministic ResNet-50 matches mode 1's ECE — entirely possible on a binary task at ~95% accuracy — then partial Bayesianization buys nothing on calibration and the clinical argument collapses. Temperature scaling costs one scalar fit and ~zero compute. Add it as a baseline column. MC dropout and deep ensembles are the other standard competitors. | new |
-| 6 | **Mode 0 has BALD ≡ 0 by construction** (`mc_predict` forces T=1), so any epistemic-uncertainty comparison against it is rigged. The deferral curve in §4.5 must use max-probability confidence for mode 0. State it in the caption. | `:675` |
-| 7 | **ECE with 15 equal-width bins on 624 samples at ~95% accuracy** is dominated by one or two bins and is badly biased and high-variance — and you are bootstrapping it and comparing it across ten models. Use adaptive/equal-mass binning and report bin counts. | `:709-716` |
-| 8 | **"Identical training budget" is false.** `_train_final_worker` uses `epochs=100` with plateau **and divergence** early-stopping, so modes train for different lengths — and the divergence guard preferentially terminates the model you are trying to rehabilitate. BO also evaluates at 20 epochs while final training runs to 100. Either fix the protocol or fix the language. | `:1126`, `:918` |
-| 9 | **Thresholds discussed but never selected.** Every clinical metric is computed at a hardcoded `threshold=0.5`, while §5.3 promises operating-point selection under an asymmetric clinical loss. Select an operating point on validation (e.g. sensitivity ≥ 0.95) and report test metrics there, or drop the claim. | `:776` |
-| 10 | **No multiplicity control.** With ~10 configurations × ~11 metrics plus CLAHE contrasts and the prior sweep, you will build 100+ intervals under a stated rule ("claim it if the interval excludes zero") that will then promote ~5 spurious findings. Pre-register one primary endpoint; label the rest exploratory. | §3.7 |
-| 11 | **Unexplained magic number**: `to_bnn` sets BatchNorm `prior_mu = 1.25`. BN γ initialises at 1.0. Nothing explains 1.25. | `:103` |
-| 12 | **Doc/code drift**: README says 50 epochs (code: 100) and 3-fold (code: 4). The early-stopping comment claims the KL makes fully-Bayesian val loss "orders larger," but `validate()` computes NLL only — no KL. | README, `:422-424` |
+1. Does per-sample BN close the last 0.06 with more calibration data (`calib_batches`, `T`)?
+2. **GroupNorm control** — swap BN for GroupNorm (no running statistics) and the problem should vanish
+   by construction. This is the cleanest possible confirmation and it is a strong figure.
+3. Does the effect scale monotonically with Bayesian *conv* coverage (modes 1 → 2 → 3 → 4)?
+4. Does `kl_portion` affect clean (BN-corrected) accuracy at all, once μ-anchoring is the only thing it
+   controls?
