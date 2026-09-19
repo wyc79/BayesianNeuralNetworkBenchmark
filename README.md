@@ -45,30 +45,67 @@ than as one global value. Options (`prior_sigma` in `build_net` / `select_hyper`
 - a float (e.g. `0.1`) — one global σ for every layer (the original fixed-prior
   setting).
 
-BatchNorm priors use a separate, looser std (`bn_prior_sigma`, default `1.0`).
+BatchNorm priors use a separate, looser std (`bn_prior_sigma`, default `1.0`) and
+their own prior mean (`bn_prior_mu`, default `1.0` — BatchNorm's γ initialises at
+1.0; pass `1.25` to reproduce the originally submitted runs).
+
+### Posterior configuration
+
+The variational **posterior** scale is a separate quantity from the prior and is
+set explicitly by `set_posterior_sigma`: per layer, from that layer's own weight
+scale (`posterior_init_scale`, default `1.0`), with BatchNorm given its own small
+σ (`bn_posterior_sigma`, default `0.01`).
+
+> This is not cosmetic. `torchbnn`'s `reset_parameters` does
+> `weight_log_sigma.fill_(prior_log_sigma)`, so the posterior scale was silently
+> inherited from the construction-time prior placeholder and never reassigned —
+> eight distinct prior settings produced exactly one posterior. Any prior sweep run
+> before this fix measured nothing.
+
+### Inference under a stochastic backbone
+
+BatchNorm's running statistics are a **function of the weights**, and a Bayesian
+conv layer resamples its weights on every forward pass — so under a weight
+posterior the stored statistics describe no network that exists at inference. The
+model trains normally and then collapses at `eval()` into a confident single-class
+predictor. `mc_predict` and `validate` therefore take a `calib_loader` (training
+data) for modes 2/3/4: each Monte-Carlo draw is frozen, BatchNorm is recalibrated
+**for that draw**, and only then is the model evaluated. Modes 0/1 keep a
+deterministic backbone, so their statistics stay valid and they take the ordinary
+path.
 
 ## Workflow
 
 ### 1. Hyperparameter selection — `code_select_resnet.ipynb`
 
 Runs `select_hyper` once per mode (0–4). Uses `scikit-optimize` Gaussian-process
-Bayesian optimization over a 3-fold split to pick **optimizer, batch size,
-learning rate, and KL-loss portion**. Writes, per mode, to
-`param/pretrained_empirical/`:
+Bayesian optimization to pick **optimizer, batch size, learning rate, and (Bayesian
+modes only) KL-loss portion**. Candidates are scored on **repeated random 90/10
+subsampling** of the training set — Monte Carlo cross-validation, *not* k-fold: the
+4 "folds" are independent random splits and their validation sets are not disjoint.
+The splits are seeded, so every candidate is scored on the same data. Writes, per
+mode, to `param/pretrained_empirical/`:
 
 - `gp_{mode}.pkl` — the full skopt result (loaded directly by the training
   notebook, so no hyperparameters are hand-transcribed).
 - `param_{mode}.txt` — human-readable summary of the selected values.
 
-> Note: `prior_sigma` / `bn_prior_sigma` are **not** searched here — they affect
-> the KL term during training and are held fixed (`"empirical"` / `1.0`) so the
-> search is comparable across modes. Vary them only in the separate prior
-> sensitivity analysis (below).
+> Notes:
+> - `kl_portion` is searched for **Bayesian modes only**. Mode 0 has no weight
+>   posterior, so the KL term is vacuous and the objective is plain NLL — λ provably
+>   does nothing. Searching it anyway spent 1 of 4 dimensions on a dead axis *for the
+>   baseline alone*, biasing the comparison toward the Bayesian models.
+> - All modes share **one search seed**. It used to be `random_state + mode`, which
+>   made search luck vary with the paper's independent variable.
+> - `prior_sigma` / `bn_prior_sigma` / `posterior_init_scale` are **not** searched —
+>   they are held fixed so the search is comparable across modes. Vary them only in
+>   the separate sensitivity analyses.
 
 ### 2. Final training + evaluation — `code_final.ipynb`
 
 - Loads the selected hyperparameters straight from `gp_{mode}.pkl`.
-- Trains one model per (mode, CLAHE) for 50 epochs, keeping the
+- Trains one model per (mode, CLAHE) for up to 100 epochs (early stopping on a
+  val-loss plateau, plus a divergence guard), keeping the
   best-validation-loss checkpoint. A **balanced validation set** of
   `VAL_PER_CLASS` (50) images per class is sampled from train with a fixed seed,
   so every model sees the same split. Per-epoch training/validation curves are

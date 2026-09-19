@@ -4,19 +4,22 @@ import torch
 
 import tqdm
 import time
+import shutil
+import tempfile
+import warnings
 import numpy as np
 import torch.nn as nn
 import torchbnn as bnn
 import matplotlib.pyplot as plt
 
+from contextlib import contextmanager
 from torch import autograd
 from torchhk import transform_model
 # from torchvision import transforms, datasets
-from torch.utils.data import DataLoader, random_split, WeightedRandomSampler
+from torch.utils.data import DataLoader, random_split, WeightedRandomSampler, Subset
 from torchvision.models import resnet50, ResNet50_Weights, inception_v3
 from torchvision import transforms
 from torchvision.transforms import InterpolationMode
-from torch.nn.functional import one_hot
 from sklearn.metrics import f1_score, roc_auc_score, average_precision_score
 
 # Fixed input sizes per run -> let cuDNN autotune the fastest conv kernels.
@@ -37,7 +40,8 @@ torch.backends.cudnn.benchmark = True
 net_structure = resnet50  # backbone
 
 def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False,
-              prior_sigma="empirical", bn_prior_sigma=1.0):
+              prior_sigma="empirical", bn_prior_sigma=1.0, bn_prior_mu=1.0,
+              posterior_init_scale=1.0, bn_posterior_sigma=0.01):
     """prior_sigma sets the Gaussian prior std for Bayesian Conv2d/Linear weights.
     Pass a float for a single global value, or a string for a per-layer scale:
       * "empirical" (default): each layer's prior std = std of its weight_mu --
@@ -48,9 +52,19 @@ def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretr
         the weight std at initialization; see set_fan_in_prior_sigma.
     bn_prior_sigma is the (separate, typically looser) std for Bayesian BatchNorm
     in the fully-Bayesian mode. Pass prior_sigma=0.1 to restore the original
-    fixed-prior behavior."""
+    fixed-prior behavior.
+
+    posterior_init_scale / bn_posterior_sigma control the VARIATIONAL POSTERIOR
+    scale, which is a separate quantity from the prior and must be set explicitly
+    -- see set_posterior_sigma. (Before this was added, torchbnn silently tied
+    the posterior scale to the construction-time prior placeholder, so every
+    prior setting produced the same posterior.)"""
     str_prior = isinstance(prior_sigma, str)
-    ps = 0.1 if str_prior else prior_sigma   # placeholder std; overwritten below
+    # Construction-time placeholder: torchbnn needs *a* prior_sigma to build the
+    # layer, and its reset_parameters seeds weight_log_sigma from it. Both are
+    # overwritten below -- the prior by set_*_prior_sigma (string priors only),
+    # the posterior by set_posterior_sigma (always).
+    ps = 0.1 if str_prior else prior_sigma
     net = net_structure(weights=weights)
     net.fc = nn.Sequential(nn.Linear(net.fc.in_features, num_classes), nn.LogSoftmax(1))
     if bayesian == 1:
@@ -61,17 +75,22 @@ def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretr
         net = to_bnn_no_bn(net, inplace=inplace, pretrained_prior=pretrained_prior, prior_sigma=ps)
     elif bayesian == 4:
         net = to_bnn(net, inplace=inplace, pretrained_prior=pretrained_prior,
-                     prior_sigma=ps, bn_prior_sigma=bn_prior_sigma)
+                     prior_sigma=ps, bn_prior_sigma=bn_prior_sigma, bn_prior_mu=bn_prior_mu)
+    is_bayes = bayesian in (1, 2, 3, 4)
     # Runs after the transforms (and thus after set_pretrained_prior, called
     # inside them) by design: the per-layer sigma override must win over the
     # construction-time scalar without disturbing the prior-mean buffers.
-    if str_prior and bayesian in (1, 2, 3, 4):
+    if str_prior and is_bayes:
         if prior_sigma == "empirical":
             net = set_empirical_prior_sigma(net)
         elif prior_sigma == "fan_in":
             net = set_fan_in_prior_sigma(net)
         else:
             raise ValueError(f"prior_sigma string must be 'empirical' or 'fan_in', got {prior_sigma!r}")
+    # The posterior scale is NOT the prior scale. Must run last, after every prior
+    # setter, so it is never clobbered.
+    if is_bayes:
+        net = set_posterior_sigma(net, scale=posterior_init_scale, bn_sigma=bn_posterior_sigma)
     return net, weights
 
 def save_net(net, path):
@@ -79,15 +98,26 @@ def save_net(net, path):
     print(f"Model saved to {path}")
 
 def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False,
-             prior_sigma="empirical", bn_prior_sigma=1.0):
+             prior_sigma="empirical", bn_prior_sigma=1.0,
+             posterior_init_scale=1.0, bn_posterior_sigma=0.01):
+    # weight_log_sigma IS in state_dict (it is a Parameter), so the posterior init
+    # here is immediately overwritten by load_state_dict. prior_sigma is NOT
+    # (plain attribute) -- that is why it must be reconstructed.
     net, _ = build_net(bayesian=bayesian, weights=weights, num_classes=num_classes,
                        inplace=inplace, pretrained_prior=pretrained_prior,
-                       prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
+                       prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma,
+                       posterior_init_scale=posterior_init_scale,
+                       bn_posterior_sigma=bn_posterior_sigma)
     map_location = None if torch.cuda.is_available() else torch.device("cpu")
     net.load_state_dict(torch.load(path, map_location=map_location, weights_only=True))
     return net
 
-def to_bnn(net, inplace=False, pretrained_prior=False, prior_sigma=0.1, bn_prior_sigma=1.0):
+def to_bnn(net, inplace=False, pretrained_prior=False, prior_sigma=0.1, bn_prior_sigma=1.0,
+           bn_prior_mu=1.0):
+    # bn_prior_mu: BatchNorm's gamma initialises at 1.0, so 1.0 is the prior mean that
+    # says "expect no rescaling". This was previously hardcoded to 1.25, which nothing
+    # in the code or the manuscript explains. Pass bn_prior_mu=1.25 to reproduce the
+    # submitted runs.
     net = transform_model(net, nn.Conv2d, bnn.BayesConv2d, inplace=inplace,
                 args={"prior_mu":0, "prior_sigma":prior_sigma, "in_channels" : ".in_channels",
                       "out_channels" : ".out_channels", "kernel_size" : ".kernel_size",
@@ -100,7 +130,7 @@ def to_bnn(net, inplace=False, pretrained_prior=False, prior_sigma=0.1, bn_prior
                  },
             attrs={"weight_mu" : ".weight"})
     net = transform_model(net, nn.BatchNorm2d, bnn.BayesBatchNorm2d, inplace=inplace,
-            args={"prior_mu": 1.25, "prior_sigma": bn_prior_sigma, "num_features" : ".num_features",
+            args={"prior_mu": bn_prior_mu, "prior_sigma": bn_prior_sigma, "num_features" : ".num_features",
                   "eps": ".eps", "momentum": ".momentum", "affine": ".affine",
                   "track_running_stats": ".track_running_stats"
                 },
@@ -108,6 +138,7 @@ def to_bnn(net, inplace=False, pretrained_prior=False, prior_sigma=0.1, bn_prior
     if pretrained_prior:
         net = set_pretrained_prior(net)
     return net
+
 
 def to_bnn_partial(net, inplace=False, pretrained_prior=False, prior_sigma=0.1):
     net = transform_model(net, nn.Linear, bnn.BayesLinear, inplace=inplace,
@@ -241,6 +272,41 @@ def set_fan_in_prior_sigma(net, gain=2.0):
     return net
 
 
+def set_posterior_sigma(net, scale=1.0, bn_sigma=0.01, floor=1e-8):
+    """Initialise the VARIATIONAL POSTERIOR scale (weight_log_sigma) per layer from
+    that layer's own weight scale, independently of the prior.
+
+    Why this exists: torchbnn's reset_parameters does
+        weight_log_sigma.data.fill_(prior_log_sigma)
+    so the posterior scale is silently inherited from whatever prior_sigma the
+    layer was CONSTRUCTED with, and nothing ever reassigns it. Adjusting the prior
+    afterwards (set_empirical_prior_sigma / set_fan_in_prior_sigma) writes only
+    prior_sigma / prior_log_sigma and leaves the posterior at the construction-time
+    placeholder. The consequence, measured: eight distinct prior settings produced
+    exactly ONE distinct posterior -- i.e. the prior sweep was a no-op.
+
+    BatchNorm gets an explicit SMALL sigma (bn_sigma) rather than its weight std:
+    std(gamma) across channels (~0.5) measures channel-to-channel VARIATION, not
+    uncertainty about each gamma, and gamma is centred near 1.0 -- so seeding the
+    posterior from it puts O(1) noise on an O(1) parameter and flips gamma's sign
+    on a few percent of draws.
+
+    scale multiplies the per-layer sigma (posterior_init_scale); sweeping it is the
+    posterior sensitivity analysis.
+    """
+    for m in net.modules():
+        if not hasattr(m, "weight_log_sigma"):
+            continue
+        is_bn = m.__class__.__name__.endswith("BatchNorm2d")
+        s = bn_sigma if is_bn else max(m.weight_mu.detach().std().item(), floor)
+        s = max(s * scale, floor)
+        with torch.no_grad():
+            m.weight_log_sigma.fill_(math.log(s))
+            if getattr(m, "bias_log_sigma", None) is not None:
+                m.bias_log_sigma.fill_(math.log(s))
+    return net
+
+
 def _has_pretrained_prior(net):
     return any(hasattr(m, "weight_prior_mu") for m in net.modules())
 
@@ -313,22 +379,30 @@ def param_summary(model, reqs = ["weight", "bn"], output = False):
 
 
 def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
+    """(1 - lambda) * NLL + lambda * KL(q(w) || p(w)), a scaled ELBO.
+
+    The KL covers the WHOLE network with a mean (per-parameter) reduction. It was
+    previously computed with last_layer_only=True, which returned an unnormalised
+    SUM over one layer's ~4k parameters: ~4000x oversized, covering a single layer,
+    and not an ELBO -- and lambda did not mean the same thing across modes, since
+    which layer is "last" depends on module iteration order.
+
+    For a deterministic model there is no weight posterior, so the KL term is
+    vacuous and the objective is plain NLL. (The old code used
+    nn.KLDivLoss(log_softmax(pred), one_hot), which is algebraically IDENTICAL to
+    NLLLoss for a one-hot target -- verified to 1e-12 -- so
+    (1-lambda)*NLL + lambda*KLDiv == NLL and lambda had no effect on mode 0. It is
+    dropped rather than left in, because a live-looking search dimension that does
+    nothing wasted 1 of 4 BO dimensions on the BASELINE only.)
+    """
     nll = nn.NLLLoss()
-    bkl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=True)
-    nnkl = nn.KLDivLoss(reduction = "batchmean", log_target=False)
-    if bayes:
-        if _has_pretrained_prior(model):
-            kl = kl_to_pretrained(model, last_layer_only=True)
-        else:
-            kl = bkl(model)
-        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * kl
+    if not bayes:
+        return nll(pred, y)
+    if _has_pretrained_prior(model):
+        kl = kl_to_pretrained(model, reduction="mean", last_layer_only=False)
     else:
-        y_hot = one_hot(y, num_classes).float()
-        # loss = nll(pred, y)
-        # KLDivLoss expects log-probabilities as input (pred is already log-softmax)
-        # and probabilities as target (one-hot); log_target=False to match.
-        loss = (1 - kl_portion) * nll(pred, y) + kl_portion * nnkl(pred, y_hot)
-    return loss
+        kl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=False)(model)
+    return (1 - kl_portion) * nll(pred, y) + kl_portion * kl
 
 def get_loader(dataset, batch_size, class_weight=None, **kwargs):
     n = len(dataset)
@@ -354,14 +428,26 @@ def get_loader(dataset, batch_size, class_weight=None, **kwargs):
     loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, **kwargs)
     return loader
 
-def validate(model, val_loader, device, val_iter=1, progress=False, return_all=False):
+def validate(model, val_loader, device, val_iter=1, progress=False, return_all=False,
+             calib_loader=None, calib_batches=2):
+    """Score `model` on val_loader, averaging over val_iter stochastic passes.
+
+    calib_loader: for a model with a Bayesian BACKBONE (modes 2/3/4), BatchNorm's
+    stored statistics are invalid (see the note above _is_bn) and eval() scores the
+    model at the chance floor. validate() is what Bayesian optimisation scores on AND
+    what checkpoint selection uses, so without this those modes were being selected
+    on a degenerate metric -- BO was optimising a flat landscape. With a calib_loader
+    each pass freezes one weight draw and recalibrates BN for it. calib_batches is
+    kept small here (2, vs 4 in mc_predict) because validate() runs every epoch;
+    the model state is always restored.
+    """
     model.to(device)
-    model.eval()
     # reduction="sum" makes val_loss invariant to batch size (sum of per-sample
     # NLL), matching the old batch_size=1 magnitude.
     nll = nn.NLLLoss(reduction="sum")
     amp_device = "cuda" if "cuda" in str(device) else "cpu"
     use_amp = amp_device == "cuda"
+    needs_bn_fix = _has_bayes_backbone(model) and calib_loader is not None
 
     def single_val():
         val_loss = 0.0
@@ -372,7 +458,6 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
             for _, data in enumerate(val_loader):
                 # send the input to the device
                 (x, y) = data
-                # y = one_hot(y, num_classes)
                 (x, y) = (x.to(device), y.to(device))
                 with torch.autocast(device_type=amp_device, enabled=use_amp):
                     pred = model(x)
@@ -385,19 +470,27 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
         targets = np.concatenate(targets)
         f1 = f1_score(outputs, targets, average='binary')
         return val_loss, val_correct/len(val_loader.dataset), f1
-    
+
     all_loss = []; all_acc = []; all_f1 = []
-    # if not bayes:
-    #     progress = False
-    #     val_iter = 1
-    if progress:
-        enumerator = tqdm.tqdm(range(int(val_iter)))
-    else:
-        enumerator = range(int(val_iter))
-    for _ in enumerator:
-        val_loss, val_acc, val_f1 = single_val()
-        # print(f"{val_loss}, {val_acc}, {val_f1}")
-        all_loss += [val_loss]; all_acc += [val_acc]; all_f1 += [val_f1]
+    enumerator = tqdm.tqdm(range(int(val_iter))) if progress else range(int(val_iter))
+
+    bn_state = _bn_snapshot(model) if needs_bn_fix else None
+    was_training = model.training
+    try:
+        for _ in enumerator:
+            if needs_bn_fix:
+                with _frozen_draw(model):
+                    _calibrate_bn_for_draw(model, calib_loader, device, calib_batches)
+                    val_loss, val_acc, val_f1 = single_val()
+            else:
+                model.eval()
+                val_loss, val_acc, val_f1 = single_val()
+            all_loss += [val_loss]; all_acc += [val_acc]; all_f1 += [val_f1]
+    finally:
+        if bn_state is not None:
+            _bn_restore(model, bn_state)
+        model.train(was_training)
+
     val_loss=np.mean(all_loss); val_acc=np.mean(all_acc); val_f1=np.mean(all_f1)
     if return_all:
         return all_loss, all_acc, all_f1
@@ -407,7 +500,12 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     num_classes, val_loader=None, best_path=None, inplace=False, output=True, \
     kl_portion=0.1, val_iter=1, prior_sigma="empirical", bn_prior_sigma=1.0,
     history_path=None, val_every=1, patience=None, min_delta=0.0, diverge_factor=3.0,
-    resume_path=None, ckpt_every=1):
+    resume_path=None, ckpt_every=1, calib_batches=2):
+    # calib_batches: for a Bayesian BACKBONE (modes 2/3/4) every validate() call
+    # recalibrates BatchNorm per weight draw, using batches from train_loader. Without
+    # it validate() scores those modes at the chance floor -- and validate() is what
+    # checkpoint selection and Bayesian optimisation both read. See _is_bn's note.
+    #
     # val_every: validate only every Nth epoch (plus always the last one) to cut
     # validation cost during the search. val_every=1 -> every epoch (default).
     #
@@ -417,8 +515,9 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     # is convergence detection, NOT "no improvement": a still-improving OR a worsening
     # val_loss is not a plateau, so neither triggers a stop (7 -> 10 is a big change, so
     # it does NOT count). Relative (not absolute) change because val_loss magnitude
-    # varies wildly across modes -- the KL term makes fully-Bayesian val_loss orders
-    # larger than the frequentist one. Because a merely-worsening loss won't stop it, a
+    # varies across modes. (An earlier version of this comment said the KL term makes
+    # fully-Bayesian val_loss "orders larger" -- it does not: validate() computes NLL
+    # only, no KL term.) Because a merely-worsening loss won't stop it, a
     # separate DIVERGENCE guard stops any run whose val_loss stays > diverge_factor x the
     # best-so-far for `patience` evals, so a blowing-up run still ends instead of running
     # to `epochs`. patience=None -> never stop early (runs the full `epochs`). Only
@@ -428,6 +527,10 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
     best_acc = 0
     best_f1 = 0
     pretrained_prior = _has_pretrained_prior(model)
+    # The training data is the calibration source for per-sample BN. None for a
+    # deterministic backbone, where the stored BN statistics are valid and validate()
+    # takes the ordinary eval() path.
+    calib_loader = train_loader if _has_bayes_backbone(model) else None
     # resume_path (full training state: model+optimizer+epoch) takes precedence over the
     # best_path warm-start, so skip the warm-start when a resume checkpoint exists.
     _resuming = (resume_path is not None) and os.path.exists(resume_path)
@@ -437,12 +540,14 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
             model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
                              prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
             model.to(device)
-            min_val_loss, best_acc, best_f1 = validate(model, val_loader, device, val_iter=val_iter)
+            min_val_loss, best_acc, best_f1 = validate(model, val_loader, device, val_iter=val_iter,
+                                                       calib_loader=calib_loader, calib_batches=calib_batches)
         else:
             best_model = load_net(best_path, bayesian=bayes, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
                                   prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
             best_model.to(device)
-            min_val_loss, best_acc, best_f1 = validate(best_model, val_loader, device, val_iter=val_iter)
+            min_val_loss, best_acc, best_f1 = validate(best_model, val_loader, device, val_iter=val_iter,
+                                                       calib_loader=calib_loader, calib_batches=calib_batches)
         print(f"Stored validation loss: {min_val_loss:.6f}, accuracy: {best_acc:.4f}, f1: {best_f1:.4f}")
     else:
         print(f"[INFO] no saved model at location {best_path}, set current best validation loss to infinity")
@@ -552,7 +657,8 @@ def train(bayes, model, device, init_lr, epochs, verbose, optimizer, train_loade
         do_val = (val_loader is not None) and (
             ((e + 1) % val_every == 0) or ((e + 1) == epochs))
         if do_val:
-            val_loss, val_acc, val_f1 = validate(model, val_loader, device, val_iter=val_iter)
+            val_loss, val_acc, val_f1 = validate(model, val_loader, device, val_iter=val_iter,
+                                                 calib_loader=calib_loader, calib_batches=calib_batches)
             print(f'avg_train_loss: {train_loss/len(train_loader.dataset):.4f}, train_acc: {train_correct/len(train_loader.dataset):.4f}, avg_val_loss: {val_loss/len(val_loader.dataset):.4f}, val_acc: {val_acc:.4f}, val_f1: {val_f1:.4f}')
             if min_val_loss > val_loss:
                 print(f'Total Validation Loss Decreased({min_val_loss:.6f}--->{val_loss:.6f}); Saving The Model')
@@ -653,6 +759,103 @@ def _is_bayesian(net):
     return any(hasattr(m, "weight_log_sigma") for m in net.modules())
 
 
+######
+# Per-sample BatchNorm inference.
+#
+# THE PROBLEM. BatchNorm's running statistics are a FUNCTION OF THE WEIGHTS. In a
+# Bayesian conv layer the weights are resampled on every forward pass, so under a
+# weight posterior there is no single correct value for them: the statistics stored
+# during training describe no network that exists at inference. Training hides this
+# completely -- BN in train mode normalises with each batch's OWN statistics and
+# silently absorbs the weight noise -- and then eval() collapses the model into a
+# confident single-class predictor. Measured (mode 3, 3 seeds): 0.500 with stored
+# stats vs 0.863 with batch stats, SAME WEIGHTS.
+#
+# WHY RECALIBRATION IS NOT ENOUGH. Re-estimating the running stats under sampled
+# weights gives E_w[stats(w)] -- the statistics MARGINALISED over the posterior. But
+# each MC pass draws a specific w_t whose activations have their own mean/var;
+# normalising draw t by the mixture's statistics is the wrong normaliser. BN needs
+# stats(w_t), a function of the weight sample, and no single stored vector can be
+# that. (Measured: pinning to pretrained stats 0.500; post-hoc recalibration 0.523.)
+#
+# THE FIX. Freeze one weight draw, recalibrate BN FOR THAT DRAW, evaluate, repeat,
+# average. Recovers 0.800 of the 0.863 ceiling. Costs one calibration pass per MC
+# sample. Deterministic and last-layer-only models keep a deterministic backbone, so
+# their BN statistics stay valid and they take the ordinary path.
+#####
+
+def _is_bn(m):
+    return m.__class__.__name__.endswith("BatchNorm2d")
+
+
+def _has_bayes_backbone(net):
+    """True iff any CONVOLUTIONAL layer is Bayesian (modes 2/3/4). Mode 1 (Bayesian
+    head only) leaves the backbone deterministic and is immune by construction."""
+    return any(m.__class__.__name__ == "BayesConv2d" for m in net.modules())
+
+
+def _bn_snapshot(net):
+    """Save every BN layer's running statistics and momentum so the per-sample
+    recalibration below can be undone. Without this, inference would silently
+    mutate the model and corrupt any later use of it (checkpointing, resumption,
+    a second evaluation)."""
+    state = {}
+    for name, m in net.named_modules():
+        if _is_bn(m) and m.track_running_stats:
+            state[name] = (
+                None if m.running_mean is None else m.running_mean.detach().clone(),
+                None if m.running_var is None else m.running_var.detach().clone(),
+                None if m.num_batches_tracked is None else m.num_batches_tracked.detach().clone(),
+                m.momentum,
+            )
+    return state
+
+
+def _bn_restore(net, state):
+    for name, m in net.named_modules():
+        if name in state:
+            rm, rv, nbt, mom = state[name]
+            if rm is not None:
+                m.running_mean.copy_(rm)
+            if rv is not None:
+                m.running_var.copy_(rv)
+            if nbt is not None:
+                m.num_batches_tracked.copy_(nbt)
+            m.momentum = mom
+
+
+@torch.no_grad()
+def _calibrate_bn_for_draw(net, calib_loader, device, calib_batches):
+    """Re-estimate BN statistics for the CURRENTLY FROZEN weight draw.
+    momentum=None -> cumulative moving average, so the estimate depends only on the
+    calibration batches, not on the (now meaningless) stored history."""
+    for m in net.modules():
+        if _is_bn(m) and m.track_running_stats:
+            m.reset_running_stats()
+            m.momentum = None
+    net.train()
+    for i, (x, _y) in enumerate(calib_loader):
+        if i >= calib_batches:
+            break
+        net(x.to(device))
+    net.eval()
+
+
+@contextmanager
+def _frozen_draw(net):
+    """Pin every Bayesian layer to ONE weight sample (torchbnn.freeze fixes
+    weight_eps), and always unfreeze on the way out."""
+    try:
+        for m in net.modules():
+            if hasattr(m, "freeze"):
+                m.freeze()
+        yield
+    finally:
+        for m in net.modules():
+            if hasattr(m, "unfreeze"):
+                m.unfreeze()
+
+
 def _safe(fn):
     try:
         return float(fn())
@@ -661,32 +864,62 @@ def _safe(fn):
 
 
 @torch.no_grad()
-def mc_predict(model, loader, device, mc_samples=50):
-    """Run T stochastic forward passes over `loader`; return predictive probs.
+def _forward_all(model, loader, device, amp_device, use_amp):
+    """One deterministic sweep of `loader` at the current weights/BN state."""
+    probs, labels = [], []
+    for x, y in loader:
+        with torch.autocast(device_type=amp_device, enabled=use_amp):
+            logp = model(x.to(device))               # log-softmax
+        probs.append(logp.float().exp().cpu())
+        labels.append(y)
+    return torch.cat(probs), torch.cat(labels)
 
-    Returns probs [T, N, C] (per-pass class probabilities) and labels [N].
-    For a deterministic (frequentist) model T is forced to 1. torchbnn layers
-    resample weights every forward even in eval mode, so eval() here only makes
-    BatchNorm deterministic. Use a NON-shuffled loader if you will compare two
-    models pairwise (so per-sample order is aligned).
+
+@torch.no_grad()
+def mc_predict(model, loader, device, mc_samples=50, calib_loader=None, calib_batches=4):
+    """Run T stochastic forward passes over `loader`; return (probs [T, N, C], labels [N]).
+
+    For a deterministic (frequentist) model T is forced to 1. Use a NON-shuffled
+    loader if you will compare two models pairwise (so per-sample order is aligned).
+
+    calib_loader: batches used to recalibrate BatchNorm for each weight draw. REQUIRED
+    for a model with a Bayesian backbone (modes 2/3/4) -- without it the stored BN
+    statistics are invalid and the model predicts one class for every image (see the
+    note above _is_bn). Pass TRAINING data; using the evaluation set would leak its
+    statistics. Models with a deterministic backbone (modes 0/1) ignore it.
     """
     model.to(device)
-    model.eval()
     T = mc_samples if _is_bayesian(model) else 1
     amp_device = "cuda" if "cuda" in str(device) else "cpu"
     use_amp = amp_device == "cuda"
-    all_probs, all_labels = [], []
-    for x, y in loader:
-        x = x.to(device)
+    needs_bn_fix = _has_bayes_backbone(model)
+
+    if needs_bn_fix and calib_loader is None:
+        warnings.warn(
+            "mc_predict: model has a Bayesian backbone but no calib_loader was given. "
+            "BatchNorm's stored statistics are invalid under a weight posterior and the "
+            "model will collapse to a single-class predictor. Pass calib_loader (training "
+            "data) to use per-sample BN statistics.", RuntimeWarning)
+
+    if not (needs_bn_fix and calib_loader is not None):
+        model.eval()
+        passes = [_forward_all(model, loader, device, amp_device, use_amp) for _ in range(T)]
+        probs = torch.stack([p for p, _ in passes]).numpy()
+        return probs, passes[0][1].numpy()
+
+    bn_state = _bn_snapshot(model)
+    was_training = model.training
+    try:
         passes = []
         for _ in range(T):
-            with torch.autocast(device_type=amp_device, enabled=use_amp):
-                logp = model(x)                      # log-softmax
-            passes.append(logp.float().exp().cpu())
-        all_probs.append(torch.stack(passes))        # [T, B, C]
-        all_labels.append(y)
-    probs = torch.cat(all_probs, dim=1).numpy()      # [T, N, C]
-    labels = torch.cat(all_labels).numpy()
+            with _frozen_draw(model):                        # pin ONE weight sample
+                _calibrate_bn_for_draw(model, calib_loader, device, calib_batches)
+                passes.append(_forward_all(model, loader, device, amp_device, use_amp))
+        probs = torch.stack([p for p, _ in passes]).numpy()  # [T, N, C]
+        labels = passes[0][1].numpy()
+    finally:
+        _bn_restore(model, bn_state)                         # leave the model as we found it
+        model.train(was_training)
     return probs, labels
 
 
@@ -868,12 +1101,16 @@ def summarize_predictions(probs_mc, labels, num_classes=2,
 
 
 def evaluate_uq(model, loader, device, mc_samples=50, num_classes=2,
-                n_bins=15, threshold=0.5, n_boot=0, seed=0):
+                n_bins=15, threshold=0.5, n_boot=0, seed=0,
+                calib_loader=None, calib_batches=4):
     """Run MC inference over `loader`, then summarize. Returns the dict described
     in summarize_predictions. To cache results and avoid re-running inference:
     call mc_predict yourself, save the probs_mc/labels arrays (e.g. np.savez),
-    and pass them to summarize_predictions on reload."""
-    probs_mc, labels = mc_predict(model, loader, device, mc_samples)
+    and pass them to summarize_predictions on reload.
+
+    calib_loader (TRAINING data) is required for a Bayesian backbone -- see mc_predict."""
+    probs_mc, labels = mc_predict(model, loader, device, mc_samples,
+                                  calib_loader=calib_loader, calib_batches=calib_batches)
     return summarize_predictions(probs_mc, labels, num_classes=num_classes,
                                  n_bins=n_bins, threshold=threshold,
                                  n_boot=n_boot, seed=seed)
@@ -895,17 +1132,125 @@ from contextlib import redirect_stdout
 from skopt.plots import plot_convergence
 
 
-def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, folds = 4,
+def seeded_split(dataset, lengths, seed):
+    """random_split with an explicit generator seed.
+
+    select_hyper's splits were previously UNSEEDED, so every Bayesian-optimisation
+    candidate was scored on a different random split of the data. The GP surrogate
+    was then partly fitting split noise rather than the hyperparameters. Seeding by
+    (search seed, fold index) makes the split a fixed property of the fold: every
+    candidate is scored on the SAME data, and the whole search is reproducible.
+    """
+    g = torch.Generator().manual_seed(int(seed))
+    return random_split(dataset, lengths, generator=g)
+
+
+class FixedParams:
+    """Minimal stand-in for a skopt result, holding only `.x`.
+
+    Module-level (not a notebook class) so that the spawned worker processes, which
+    import model_fcns, can unpickle it. See save_matched_params.
+    """
+    def __init__(self, x):
+        self.x = list(x)
+
+
+def save_matched_params(param_folder, mode, optimizer, batch, lr, kl_portion=None):
+    """Write MATCHED hyperparameters for `mode` as gp_{mode}.pkl.
+
+    The matched design runs Bayesian optimisation on the two ENDPOINTS (mode 0 and
+    mode 4), fixes optimizer / batch / learning rate across every mode, and lets only
+    kl_portion vary per mode (a cheap 1-D sweep). This is what makes the manuscript's
+    own claim -- "the degree of Bayesian parameterization was varied while all other
+    model components were held constant" -- actually true; per-mode search made it
+    false, and confounded search luck with the paper's independent variable.
+
+    Writing the result in the same gp_{mode}.pkl format the search produces means the
+    downstream workers (_train_final_worker, _kl_sweep_worker) consume it unchanged.
+
+    kl_portion=None -> mode 0, whose search space has no KL dimension (the KL term is
+    vacuous without a weight posterior).
+    """
+    os.makedirs(param_folder, exist_ok=True)
+    batch_exp = int(round(math.log2(batch)))
+    if 2 ** batch_exp != int(batch):
+        raise ValueError(f"batch must be a power of two, got {batch}")
+    x = [optimizer, batch_exp, float(lr)]
+    if kl_portion is not None:
+        x.append(float(kl_portion))
+    path = os.path.join(param_folder, f"gp_{mode}.pkl")
+    # plain joblib dump: store_objective=False inspects res.specs, which a real skopt
+    # result has and this stand-in does not.
+    dump(FixedParams(x), path)
+    with open(os.path.join(param_folder, f"param_{mode}.txt"), "w") as f:
+        f.write(f"Optimizer: {optimizer.__name__}\n")
+        f.write(f"Batch size: {int(batch)}\n")
+        f.write(f"Learning rate: {lr}\n")
+        f.write(f"KL Loss portion: {kl_portion if kl_portion is not None else 'n/a (no weight posterior)'}\n")
+        f.write("Source: MATCHED from the BO anchor (see save_matched_params)\n")
+    print(f"[MATCHED] mode {mode}: opt={optimizer.__name__}, batch={int(batch)}, "
+          f"lr={lr:.3e}, kl={kl_portion} -> {path}")
+    return path
+
+
+def unpack_gp(gp):
+    """(optimizer, batch, lr, kl_portion) from a saved skopt result.
+
+    Mode 0's search space has NO kl_portion dimension -- the KL term is vacuous
+    without a weight posterior, so lambda provably does nothing (see loss_fcn_train).
+    Its gp.x therefore has 3 entries, not 4, and `opt, batch_exp, lr, kl = gp.x`
+    raises. kl_portion is reported as 0.0 for mode 0, which is what it effectively was.
+    """
+    if len(gp.x) == 4:
+        opt, batch_exp, lr, kl = gp.x
+    elif len(gp.x) == 3:
+        (opt, batch_exp, lr), kl = gp.x, 0.0
+    else:
+        raise ValueError(f"unexpected search-space dimensionality: {len(gp.x)}")
+    return opt, 2 ** int(batch_exp), float(lr), float(kl)
+
+
+def fold_split(dataset, seed, es_frac=0.1, score_frac=0.1):
+    """Split one search fold into THREE disjoint parts: train / early-stop / score.
+
+    Why three and not two: the search score used to be the F1 at the best-validation-
+    loss epoch, measured on the SAME split that early stopping and checkpoint
+    selection had just optimised against. That is an optimistically biased estimate
+    of the candidate's quality -- and the bias grows with how many epochs the run had
+    to select from, so it is LARGER for the slow-converging Bayesian modes. The mode
+    is this paper's independent variable, so a mode-dependent bias in the selection
+    score is a confound, not just noise.
+
+    The early-stop fold picks the checkpoint; the score fold, which nothing has
+    optimised against, reports it.
+    """
+    n = len(dataset)
+    n_es = max(1, int(round(n * es_frac)))
+    n_score = max(1, int(round(n * score_frac)))
+    n_train = n - n_es - n_score
+    if n_train < 1:
+        raise ValueError(f"dataset too small for a 3-way fold split: n={n}")
+    return seeded_split(dataset, [n_train, n_es, n_score], seed=seed)
+
+
+def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
                 random_state = 79, param_folder=None, num_workers=12, plot=False, x0=None,
                 pretrained_prior=False, prior_sigma="empirical", bn_prior_sigma=1.0,
-                lr_bounds=(10**-10, 10**-1)):
+                lr_bounds=(10**-10, 10**-1), es_frac=0.1, score_frac=0.1):
+    # NOTE: `train_portion` is gone. Each fold is now split THREE ways
+    # (train / early-stop / score) by es_frac + score_frac -- see fold_split and C13.
     # NOTE: x0 format changed -- the search space's 2nd dimension is now the
     # batch-size EXPONENT (batch = 2**exp, valid 3..8 -> batch 8..256), not the raw
     # batch size. Any x0 saved before this change must be converted (e.g. batch 16
     # -> 4). The lower bound is 3 (batch 8): tiny batches leave the GPU idle and
     # slow down every fold, so they are excluded from the search.
+    #
+    # NOTE: this is REPEATED RANDOM 90/10 SUBSAMPLING (Monte Carlo cross-validation),
+    # NOT k-fold: the "folds" are independent random splits and their validation sets
+    # are not disjoint. Do not describe it as k-fold or "out-of-fold" in the paper --
+    # the code is public.
     _, count = np.unique(dataset.targets, return_counts=True)
-    class_weight = 1/count 
+    class_weight = 1/count
     print(f"Set sample weights: {class_weight}")
     startTime = time.time()
     i_iter = 0
@@ -913,8 +1258,6 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     if not bayesian:
         val_iter = 1
 
-    n_train = int(len(dataset) * train_portion)
-    n_val = len(dataset) - n_train
     epochs = 20
     num_classes = 2
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -922,19 +1265,32 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     # Optimize the batch-size exponent so candidates are restricted to powers of
     # two (batch = 2**batch_exp -> 8,16,...,256) while keeping the dimension
     # ordinal, which the GP surrogate can exploit (unlike a one-hot Categorical).
+    #
+    # kl_portion is searched for BAYESIAN MODES ONLY. For mode 0 there is no weight
+    # posterior, so the KL term is vacuous and the objective is plain NLL (see
+    # loss_fcn_train) -- lambda provably does nothing. Searching it anyway spent 1 of
+    # 4 dimensions on a dead axis FOR THE BASELINE ALONE, so at a fixed iteration
+    # budget the baseline got a less efficient search than its Bayesian competitors:
+    # a bias in favour of the paper's own headline. Mode 0 now searches 3 live
+    # dimensions.
     space = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
             Integer(3, 8, name="batch_exp"),
-            Real(lr_bounds[0], lr_bounds[1], "log-uniform", name="lr"),
-            Real(1e-4, 0.3, "log-uniform", name="kl_portion")]   # capped: kl_portion>~0.3
-            #   makes the KL term dominate and the Bayesian weights diverge (f1=0),
-            #   so the search wastes iterations. 0.3 keeps candidates trainable.
+            Real(lr_bounds[0], lr_bounds[1], "log-uniform", name="lr")]
+    if bayesian:
+        # log-uniform: the KL is now a full-network MEAN (per-parameter), ~4000x
+        # smaller than the old unnormalised single-layer sum, so a uniform Real[0,1]
+        # range no longer spans anything meaningful.
+        space.append(Real(1e-4, 0.3, "log-uniform", name="kl_portion"))
+        #   capped: kl_portion > ~0.3 makes the KL term dominate and the Bayesian
+        #   weights diverge (f1=0), so the search wastes iterations.
 
     @use_named_args(space)
     def objective(**params):
         nonlocal i_iter
         i_iter += 1
         startTime_kernel = time.time()
-        opt, lr, kl_portion = params["opt"], params["lr"], params["kl_portion"]
+        opt, lr = params["opt"], params["lr"]
+        kl_portion = params.get("kl_portion", 0.0)   # mode 0: no KL dimension
         batch = 2 ** int(params["batch_exp"])
         print("")
         print(f"[INFO] Combination: {i_iter}/{iterations} | mode={bayesian}")
@@ -947,36 +1303,69 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
             fold_start = time.time()
             model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
                                  prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
-            train_set, val_set = random_split(dataset, [n_train, n_val])
+            # THREE disjoint parts (C13). Seeded per fold, NOT per candidate: every
+            # candidate is scored on the same `folds` splits, so differences between
+            # candidates are differences in hyperparameters, not in the data they
+            # happened to draw.
+            #   train_set -> fit
+            #   es_set    -> early stopping + checkpoint selection
+            #   score_set -> the reported score. Nothing optimises against it.
+            train_set, es_set, score_set = fold_split(
+                dataset, seed=(random_state or 0) + i,
+                es_frac=es_frac, score_frac=score_frac)
             train_loader = get_loader(train_set, batch_size=batch, class_weight=class_weight, num_workers=num_workers)
-            # val_loader = get_loader(val_set, batch_size=1, class_weight=[1,1], shuffle=True, num_workers=num_workers)
-            # train_loader = DataLoader(train_set, batch_size=batch, shuffle=True, num_workers=num_workers)
-            val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
-                                    pin_memory=torch.cuda.is_available(),
-                                    persistent_workers=num_workers > 0,
-                                    **({"prefetch_factor": 4} if num_workers > 0 else {}))
-            with redirect_stdout(io.StringIO()):
-                best_loss, best_acc, best_f1 = train(bayes=bayesian, model=model, device=device,
-                                init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader,
-                                num_classes=num_classes, val_loader=val_loader, best_path=None,
-                                inplace=True, output=True, kl_portion=kl_portion, val_iter=val_iter,
-                                prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma, val_every=2)
-            print(f"[PROGRESS] Fold {i+1}, val_loss: {best_loss:.4f}, val_acc: {best_acc:.4f}, val_f1: {best_f1:.4f}, time: {time.time()-fold_start:.1f}s")
-            all_loss += [best_loss]
-            all_acc += [best_acc]
-            all_f1 += [best_f1]
+            _eval_kwargs = dict(batch_size=256, shuffle=False, num_workers=num_workers,
+                                pin_memory=torch.cuda.is_available(),
+                                persistent_workers=num_workers > 0,
+                                **({"prefetch_factor": 4} if num_workers > 0 else {}))
+            es_loader = DataLoader(es_set, **_eval_kwargs)
+            score_loader = DataLoader(score_set, **_eval_kwargs)
+
+            # train() keeps the best-val-loss checkpoint on the ES fold. best_path is a
+            # per-fold temp file so the model we score is the SELECTED one, not
+            # whatever the last epoch happened to leave behind.
+            ckpt_dir = tempfile.mkdtemp(prefix="bo_fold_")
+            ckpt = os.path.join(ckpt_dir, "best.pt")
+            try:
+                with redirect_stdout(io.StringIO()):
+                    train(bayes=bayesian, model=model, device=device,
+                          init_lr=lr, epochs=epochs, verbose=0, optimizer=opt, train_loader=train_loader,
+                          num_classes=num_classes, val_loader=es_loader, best_path=ckpt,
+                          inplace=True, output=True, kl_portion=kl_portion, val_iter=val_iter,
+                          prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma, val_every=2)
+                    # Score the SELECTED checkpoint on the held-out fold. Load the
+                    # weights back into the model we already built -- NOT via load_net,
+                    # which would reconstruct a pretrained ResNet-50 from scratch (a
+                    # 100 MB load) on every fold of every iteration just to overwrite it,
+                    # and would recompute the empirical priors from the wrong weights.
+                    # If training diverged, no checkpoint was ever written -> score the
+                    # run as a failure rather than silently scoring diverged weights.
+                    if os.path.exists(ckpt):
+                        model.load_state_dict(torch.load(ckpt, map_location=device, weights_only=True))
+                        calib = train_loader if _has_bayes_backbone(model) else None
+                        s_loss, s_acc, s_f1 = validate(model, score_loader, device, val_iter=val_iter,
+                                                       calib_loader=calib)
+                    else:
+                        s_loss, s_acc, s_f1 = float("inf"), 0.0, 0.0
+            finally:
+                shutil.rmtree(ckpt_dir, ignore_errors=True)
+
+            print(f"[PROGRESS] Fold {i+1}, score_loss: {s_loss:.4f}, score_acc: {s_acc:.4f}, score_f1: {s_f1:.4f}, time: {time.time()-fold_start:.1f}s")
+            all_loss += [s_loss]
+            all_acc += [s_acc]
+            all_f1 += [s_f1]
             # Tear down this fold's loaders deterministically so DataLoader workers
             # shut down NOW (freeing their shared-memory/prefetch buffers) instead of
             # at GC time -- under several concurrent searches that accumulation is what
             # pushes /dev/shm over the edge and aborts a worker. Also release GPU cache.
-            del model, train_loader, val_loader
+            del model, train_loader, es_loader, score_loader
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
         mean_loss = np.mean(all_loss)
         mean_acc = np.mean(all_acc)
         mean_f1 = np.mean(all_f1)
         endTime_kernel = time.time()
-        print(f"mean_loss: {mean_loss:.4f}, mean_acc:{mean_acc:.4f}, mean_f1: {mean_f1:.4f}")
+        print(f"mean_score_loss: {mean_loss:.4f}, mean_score_acc:{mean_acc:.4f}, mean_score_f1: {mean_f1:.4f}")
         print(f"[INFO] time taken: {endTime_kernel - startTime_kernel:.2f}s")
         print("")
         return -mean_f1
@@ -987,12 +1376,14 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
     # and continue for the remaining iterations -- so just re-run the cell and it
     # picks up where it stopped. (store_objective=False: don't pickle the closure /
     # dataset, only the search state.)
-    # Decorrelate the per-mode searches. With a single shared random_state every
-    # mode evaluates the SAME random initial points, so they all spend their
-    # exploration budget on the identical combos (incl. the same divergent ones).
-    # Offsetting by the mode id gives each mode an independent search while staying
-    # fully reproducible. Resume recomputes the same seed, so checkpoints still work.
-    search_seed = random_state + bayesian if random_state is not None else None
+    # ONE search seed for every mode. This previously read
+    #     search_seed = random_state + bayesian
+    # to "decorrelate" the per-mode searches -- which means each mode searched from a
+    # different set of random initial points, so search LUCK varied with the mode. The
+    # mode is this paper's independent variable, so that confounds the comparison with
+    # the thing being compared, and the manuscript's claim that "all other components
+    # were held constant" was false. Every mode now sees the same initial design.
+    search_seed = random_state
     ckpt_path = os.path.join(param_folder, f"checkpoint_{bayesian}.pkl")
     saver = CheckpointSaver(ckpt_path, store_objective=False)
     x0_resume, y0_resume, n_done = x0, None, 0
@@ -1022,8 +1413,12 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
         f.write(f"Optimizer: {gp.x[0].__name__}\n")
         f.write(f"Batch size: {2 ** gp.x[1]}\n")
         f.write(f"Learning rate: {gp.x[2]}\n")
-        f.write(f"KL Loss portion: {gp.x[3]}\n")
-        f.close()
+        # Mode 0 has no kl_portion dimension (the KL term is vacuous without a weight
+        # posterior -- see loss_fcn_train), so gp.x has 3 entries, not 4.
+        if bayesian:
+            f.write(f"KL Loss portion: {gp.x[3]}\n")
+        else:
+            f.write("KL Loss portion: n/a (no weight posterior; objective is plain NLL)\n")
 
     endTime = time.time()
     print(f"[INFO] total time taken to select the parameter: {endTime - startTime:.2f}s")
@@ -1033,7 +1428,7 @@ def select_hyper(dataset, train_portion = 0.8, bayesian=0, iterations = 20, fold
 
     dump(gp, os.path.join(param_folder, f"gp_{bayesian}.pkl"), store_objective=False)
     # load with: load('result.pkl')
-    del gp
+    return gp
 
 
 # ---------------------------------------------------------------------------
@@ -1081,9 +1476,10 @@ def _cpu_headroom():
 
 
 def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, param_folder,
-                         train_portion=0.9, iterations=25, folds=3, random_state=79,
+                         iterations=25, folds=3, random_state=79,
                          pretrained_prior=True, prior_sigma="empirical",
-                         bn_prior_sigma=1.0, size=224, lr_bounds=(1e-10, 1e-1)):
+                         bn_prior_sigma=1.0, size=224, lr_bounds=(1e-10, 1e-1),
+                         es_frac=0.1, score_frac=0.1):
     """Top-level worker for run_modes_parallel: rebuild the dataset from the CLAHE
     cache and run select_hyper for ONE mode. Must be a module-level function so
     'spawn' child processes can pickle it by reference -- a closure / notebook-cell
@@ -1112,11 +1508,12 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
     tfm = make_transforms(clahe=True, size=size, train=True, precomputed_clahe=True)
     dataset = datasets.ImageFolder(root=data_cache_root, transform=tfm)
     print(f"[WORKER] mode={mode} starting (num_workers={num_workers})", flush=True)
-    select_hyper(dataset, train_portion=train_portion, bayesian=mode,
+    select_hyper(dataset, bayesian=mode,
                  iterations=iterations, folds=folds, random_state=random_state,
                  param_folder=param_folder, num_workers=num_workers, plot=False,
                  pretrained_prior=pretrained_prior, prior_sigma=prior_sigma,
-                 bn_prior_sigma=bn_prior_sigma, lr_bounds=lr_bounds)
+                 bn_prior_sigma=bn_prior_sigma, lr_bounds=lr_bounds,
+                 es_frac=es_frac, score_frac=score_frac)
     print(f"[WORKER] mode={mode} done", flush=True)
 
 
@@ -1188,8 +1585,7 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     # Selected hyperparameters straight from the per-CLAHE BO result (batch was
     # optimized as an exponent -> 2**exp).
     gp = _skload(os.path.join(param_dirs[cla], f"gp_{mode}.pkl"))
-    opt, batch_exp, lr, kl = gp.x
-    b = 2 ** int(batch_exp)
+    opt, b, lr, kl = unpack_gp(gp)
     print(f"[META] mode={mode}, CLAHE={cla} | opt={opt.__name__}, batch={b}, "
           f"lr={lr:.2e}, kl_portion={kl:.4f}", flush=True)
     val_iter = 12 if mode else 1
@@ -1299,8 +1695,7 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
 
     # BO-selected opt/batch/lr for this (mode, CLAHE); kl is the swept override.
     gp = _skload(os.path.join(param_dirs[sweep_clahe], f"gp_{mode}.pkl"))
-    opt, batch_exp, lr, kl_bo = gp.x
-    b = 2 ** int(batch_exp)
+    opt, b, lr, kl_bo = unpack_gp(gp)
     val_iter = 12 if mode else 1
     print(f"[META] mode={mode} | FIXED opt={opt.__name__}, batch={b}, lr={lr:.2e} "
           f"(BO kl was {kl_bo:.4f}); this run kl={kl:g}", flush=True)

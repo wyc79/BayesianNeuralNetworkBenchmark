@@ -1,17 +1,45 @@
 # Revised Manuscript Sections — Manuscript 1876601
 
-> # ⛔ §3.4, §3.5, §5.2 and the Abstract CONTAIN A FALSE MECHANISM — read `03_CRITICAL_code_fix.md` first
+> # ⛔ THE THESIS OF THIS DRAFT IS RETRACTED — do not draft from it without reading this
 >
-> These sections attribute the fully Bayesian failure to the KL term dragging 23M weights toward zero. **That is false** — `loss_fcn_train` uses `last_layer_only=True` and the KL never acted on those weights. The verified cause is **posterior initialisation** (torchbnn: `weight_log_sigma.fill_(prior_log_sigma)`; `build_net` constructs at σ = 0.1 and nothing overwrites it).
+> **This banner is itself one generation stale, and the draft below is built on a mechanism that has since
+> been disproved.** It nominates **prior misspecification** — and this banner previously nominated
+> **posterior initialisation** — as the paper's invariant contribution. **Both are wrong as the headline
+> mechanism.**
 >
-> Three further corrections before these sections are usable:
-> - **§3.3's "five-level ladder" is two rungs.** Mode 1 ≈ 4k probabilistic params; modes 2/3/4 all ≈ 23M, differing by <1%. The Introduction's research question ("how much Bayesian coverage is needed") is **not supported by this design**. Add `to_bnn_last_k_blocks` or drop the question.
-> - **§3.5's "scaled ELBO" is not what the code computes** (`last_layer_only=True`).
-> - **§3.6's "k-fold cross-validation" is not what `select_hyper` does** (repeated random splits, unseeded).
+> **The measured cause of the fully Bayesian collapse is BatchNorm.** Its running statistics are a
+> *function of the weights*; a Bayesian conv layer resamples its weights every forward pass, so under a
+> weight posterior no stored value is correct. Training hides this entirely; `eval()` collapses the model
+> into a confident single-class predictor. Measured (mode 3, 3 seeds, **same weights**, only the BN path
+> changed): **0.500** stored / **0.863** batch / **0.800** per-sample. Decomposition: **~71% artifact,
+> ~29% real.**
 >
-> **Status.** These are the sections that do **not** depend on the pending results run, plus a Results scaffold whose placeholders are keyed to the artifacts `code_final.ipynb` emits. Placeholders are marked `[[…]]`.
+> **Sections that must be REWRITTEN, not edited** (they argue the retracted thesis):
+> - **Abstract** — frames the failure as "optimisation or prior misspecification".
+> - **Introduction, contribution 2** — "a diagnosis of prior misspecification as a substantial cause".
+> - **§3.4 Prior specification** — the "KL pulls 23M weights toward the origin" story; also cites the conv
+>   weight sd as **0.0016**, which is wrong by ~20× (real: ≈0.031).
+> - **§5.2** — the heading itself: "Prior misspecification, not Bayesian inference, explains the fully
+>   Bayesian failure."
+> - **§6 Conclusion guidance** — "state the prior-misspecification finding, which holds regardless of which
+>   model wins." It does not hold. The BatchNorm artifact is the invariant finding.
 >
-> **Headline-agnostic by design** — but note the audit's central warning: the *invariant contribution* nominated below (prior misspecification) is the very claim most at risk. Swap it for the posterior-initialisation finding, which holds regardless of which model wins. **Pre-commit to the mechanism; hedge the ranking. The current drafts do the reverse.**
+> **Sections that need factual corrections:**
+> - **§3.5** — "This is a scaled evidence lower bound." Not as submitted (`last_layer_only=True`, an
+>   unnormalised single-layer sum). **It is true of the code now**, after the fix.
+> - **§3.6** — "out-of-fold F1 across a k-fold cross-validated split." False: repeated random 90/10
+>   subsampling (Monte Carlo CV).
+> - **§3.7** — omits the per-sample BatchNorm procedure, which is now the paper's central method.
+> - **§5.4 Limitations** — still carries the bootstrap-instead-of-seeds defence (**withdrawn as unsound**;
+>   multi-seed is now committed) and omits the GroupNorm limitation.
+> - **§3.3 "five-level ladder"** — really two rungs by parameter count (~4k vs ~23M ± <1%). **Author
+>   decision: depth-ordered variants will NOT be added**; this is handled as a stated limitation.
+>
+> **Sections that STAND as written:** Related Work, §3.1 validation-set rebuild, §3.2 augmentations,
+> §4.6 CLAHE withdrawal, and the "no comparative claim unless the interval excludes zero" standard.
+>
+> **Current sources of truth:** `05_FINDINGS_REGISTER.md` (canonical findings),
+> `01_Response_to_Reviewers.md` (the response), `06_Paper_Change_Map.md` (where to change what).
 
 ---
 

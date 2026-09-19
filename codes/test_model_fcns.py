@@ -222,6 +222,252 @@ def t_make_transforms():
             assert torch.isfinite(xt).all() and torch.isfinite(xe).all()
 
 
+def t_posterior_sigma_init():
+    """REGRESSION (audit C1/S1): the posterior scale weight_log_sigma must be
+    initialised from each layer's own weight scale -- NOT silently inherited
+    from the construction-time prior placeholder (log 0.1). This single
+    assertion would have caught the bug that invalidated the prior sweep."""
+    import math
+    import torchbnn as bnn
+    cl_types = (bnn.BayesConv2d, bnn.BayesLinear)
+    base = math.log(0.1)
+
+    net, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES,
+                            prior_sigma="empirical")
+    for m in net.modules():
+        if isinstance(m, cl_types):
+            want = math.log(max(m.weight_mu.detach().std().item(), 1e-8))
+            got = m.weight_log_sigma.detach().mean().item()
+            assert abs(got - want) < 1e-4, \
+                f"posterior sigma not set from weight scale: got {got}, want {want}"
+            assert abs(got - base) > 1e-3 or abs(want - base) < 1e-3, \
+                "posterior sigma still stuck at the log(0.1) placeholder"
+            if getattr(m, "bias_log_sigma", None) is not None:
+                assert abs(m.bias_log_sigma.detach().mean().item() - want) < 1e-4
+
+    # posterior_init_scale rescales the init. Re-init the SAME net (two builds with
+    # weights=None get different random weights, so their sigmas would differ anyway).
+    before = {id(m): m.weight_log_sigma.detach().mean().item()
+              for m in net.modules() if isinstance(m, cl_types)}
+    fcns.set_posterior_sigma(net, scale=0.5)
+    for m in net.modules():
+        if isinstance(m, cl_types):
+            d = m.weight_log_sigma.detach().mean().item() - before[id(m)]
+            assert abs(d - math.log(0.5)) < 1e-4, "posterior_init_scale not applied"
+
+    # mode 4: BatchNorm gets its own SMALL sigma (std(gamma) across channels
+    # measures channel variation, not per-parameter uncertainty)
+    net4, _ = fcns.build_net(bayesian=4, weights=None, num_classes=NUM_CLASSES,
+                             prior_sigma="empirical")
+    bn = [m for m in net4.modules()
+          if m.__class__.__name__.endswith("BatchNorm2d") and hasattr(m, "weight_log_sigma")]
+    assert bn, "mode 4 should have Bayesian BatchNorm"
+    for m in bn:
+        assert abs(m.weight_log_sigma.detach().mean().item() - math.log(0.01)) < 1e-4, \
+            "BatchNorm posterior sigma should be bn_posterior_sigma (0.01)"
+
+
+def t_kl_full_scope_mean():
+    """REGRESSION (audit C3/C4): the training KL must cover the FULL network
+    with a mean reduction (a scaled ELBO term), not one layer's unnormalised
+    sum (~4000x oversized)."""
+    net, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES,
+                            pretrained_prior=True, prior_sigma="empirical")
+    net.train()
+    x = torch.rand(2, 3, IMG, IMG)
+    y = torch.randint(0, NUM_CLASSES, (2,))
+    torch.manual_seed(0); pred = net(x)
+    p = 0.1
+    loss = fcns.loss_fcn_train(bayes=3, model=net, pred=pred, y=y,
+                               num_classes=NUM_CLASSES, kl_portion=p)
+    import torch.nn as nn
+    expected = ((1 - p) * nn.NLLLoss()(pred, y)
+                + p * fcns.kl_to_pretrained(net, reduction="mean", last_layer_only=False))
+    assert torch.allclose(loss, expected, rtol=1e-5), \
+        f"training KL is not full-network mean: loss={loss.item()}, expected={expected.item()}"
+
+
+def t_mode0_loss_is_pure_nll():
+    """Audit C5: the deterministic branch is provably NLL (KLDivLoss(one-hot)
+    == NLL); the code must say so -- loss == NLL for every kl_portion."""
+    net, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES)
+    net.train()
+    x = torch.rand(2, 3, IMG, IMG)
+    y = torch.randint(0, NUM_CLASSES, (2,))
+    pred = net(x)
+    import torch.nn as nn
+    ref = nn.NLLLoss()(pred, y)
+    for p in (0.0, 0.1, 0.9):
+        loss = fcns.loss_fcn_train(bayes=0, model=net, pred=pred, y=y,
+                                   num_classes=NUM_CLASSES, kl_portion=p)
+        assert torch.allclose(loss, ref, rtol=1e-5), \
+            f"mode-0 loss must be plain NLL (kl_portion={p})"
+
+
+def _bn_state_snapshot(net):
+    out = {}
+    for name, m in net.named_modules():
+        if m.__class__.__name__.endswith("BatchNorm2d"):
+            out[name] = (m.running_mean.detach().clone(),
+                         m.running_var.detach().clone(),
+                         m.momentum)
+    return out
+
+
+def t_mc_predict_per_sample_bn():
+    """REGRESSION (audit C6/C7): for a Bayesian BACKBONE, mc_predict must use
+    per-sample BatchNorm statistics (freeze one weight draw, recalibrate BN for
+    that draw, predict, repeat) -- and must restore BN state and unfreeze
+    afterwards, so the model is unchanged for callers."""
+    ds = SyntheticChest(16)
+    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    calib = DataLoader(ds, batch_size=4, shuffle=False)
+    net, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES)
+
+    before = _bn_state_snapshot(net)
+    probs, labels = fcns.mc_predict(net, loader, DEVICE, mc_samples=3,
+                                    calib_loader=calib, calib_batches=2)
+    assert probs.shape == (3, len(ds), NUM_CLASSES), probs.shape
+    assert labels.shape == (len(ds),)
+    assert np.isfinite(probs).all()
+
+    # BN state restored exactly
+    after = _bn_state_snapshot(net)
+    for name in before:
+        bm, bv, bmom = before[name]; am, av, amom = after[name]
+        assert torch.allclose(bm, am), f"{name}: running_mean not restored"
+        assert torch.allclose(bv, av), f"{name}: running_var not restored"
+        assert bmom == amom, f"{name}: momentum not restored"
+    # nothing left frozen
+    for m in net.modules():
+        assert getattr(m, "weight_eps", None) is None, "layer left frozen"
+
+    # deterministic / last-layer models keep the old path (BN valid)
+    net1, _ = fcns.build_net(bayesian=1, weights=None, num_classes=NUM_CLASSES)
+    p1, l1 = fcns.mc_predict(net1, loader, DEVICE, mc_samples=3)
+    assert p1.shape == (3, len(ds), NUM_CLASSES)
+
+
+def t_validate_per_sample_bn():
+    """REGRESSION (audit C6): validate() -- which BO scores on and checkpoint
+    selection uses -- must not score a Bayesian backbone on invalid BN running
+    stats. With a calib_loader it must take the per-sample-BN path and restore
+    the model state afterwards."""
+    ds = SyntheticChest(16)
+    loader = DataLoader(ds, batch_size=4, shuffle=False)
+    calib = DataLoader(ds, batch_size=4, shuffle=False)
+    net, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES)
+
+    before = _bn_state_snapshot(net)
+    loss, acc, f1 = fcns.validate(net, loader, DEVICE, val_iter=2, calib_loader=calib)
+    assert np.isfinite(loss) and 0.0 <= acc <= 1.0 and 0.0 <= f1 <= 1.0
+    after = _bn_state_snapshot(net)
+    for name in before:
+        assert torch.allclose(before[name][0], after[name][0]), f"{name}: BN not restored"
+        assert before[name][2] == after[name][2], f"{name}: momentum not restored"
+    for m in net.modules():
+        assert getattr(m, "weight_eps", None) is None, "layer left frozen"
+
+
+def t_bn_prior_mu():
+    """Audit C10: BatchNorm's prior mean was hardcoded to 1.25, which nothing
+    explains -- gamma initialises at 1.0. Default is now 1.0; 1.25 remains
+    reachable to reproduce the submitted runs."""
+    net, _ = fcns.build_net(bayesian=4, weights=None, num_classes=NUM_CLASSES)
+    bn = [m for m in net.modules()
+          if m.__class__.__name__.endswith("BatchNorm2d") and hasattr(m, "prior_mu")]
+    assert bn, "mode 4 should have Bayesian BatchNorm"
+    assert all(abs(m.prior_mu - 1.0) < 1e-9 for m in bn), "BN prior_mu should default to 1.0"
+
+    net_old, _ = fcns.build_net(bayesian=4, weights=None, num_classes=NUM_CLASSES,
+                                bn_prior_mu=1.25)
+    bn_old = [m for m in net_old.modules()
+              if m.__class__.__name__.endswith("BatchNorm2d") and hasattr(m, "prior_mu")]
+    assert all(abs(m.prior_mu - 1.25) < 1e-9 for m in bn_old), "bn_prior_mu not honoured"
+
+
+def t_seeded_split():
+    """REGRESSION (audit C11): hyperparameter-search splits must be seeded --
+    identical for the same seed (so every BO candidate is scored on the same
+    data), different across seeds, disjoint, and covering."""
+    ds = SyntheticChest(16)
+    a1, b1 = fcns.seeded_split(ds, [12, 4], seed=7)
+    a2, b2 = fcns.seeded_split(ds, [12, 4], seed=7)
+    assert list(a1.indices) == list(a2.indices) and list(b1.indices) == list(b2.indices), \
+        "same seed must give the same split"
+    a3, b3 = fcns.seeded_split(ds, [12, 4], seed=8)
+    assert list(a1.indices) != list(a3.indices), "different seeds should differ"
+    got = sorted(list(a1.indices) + list(b1.indices))
+    assert got == list(range(16)), "split must be disjoint and covering"
+
+
+def t_fold_split_three_way():
+    """REGRESSION (audit C13): the BO score must NOT come from the same split used
+    for early stopping / checkpoint selection -- that is optimistically biased, and
+    the bias grows with the number of epochs a mode gets to select from, so it
+    differs BY MODE (the paper's independent variable). fold_split gives each fold
+    three disjoint parts: train / early-stop / score."""
+    ds = SyntheticChest(20)
+    tr, es, sc = fcns.fold_split(ds, seed=3, es_frac=0.1, score_frac=0.1)
+
+    ti, ei, si = set(tr.indices), set(es.indices), set(sc.indices)
+    assert ti and ei and si, "every part must be non-empty"
+    assert not (ti & ei) and not (ti & si) and not (ei & si), \
+        "train / early-stop / score folds must be DISJOINT -- this is the whole point"
+    assert sorted(ti | ei | si) == list(range(20)), "folds must cover the dataset"
+
+    tr2, es2, sc2 = fcns.fold_split(ds, seed=3, es_frac=0.1, score_frac=0.1)
+    assert list(sc.indices) == list(sc2.indices), "same seed must give the same folds"
+    _, _, sc3 = fcns.fold_split(ds, seed=4, es_frac=0.1, score_frac=0.1)
+    assert list(sc.indices) != list(sc3.indices), "different seeds should differ"
+
+
+def t_unpack_gp():
+    """Mode 0's search space has no kl_portion dimension (the KL is vacuous without a
+    weight posterior), so its gp.x has 3 entries. Downstream code used to unpack four
+    (`opt, batch_exp, lr, kl = gp.x`) and would crash on the baseline."""
+    class FakeGP:
+        def __init__(self, x): self.x = x
+
+    opt, b, lr, kl = fcns.unpack_gp(FakeGP([Adam, 5, 1e-3, 0.02]))
+    assert opt is Adam and b == 32 and abs(lr - 1e-3) < 1e-12 and abs(kl - 0.02) < 1e-12
+
+    opt, b, lr, kl = fcns.unpack_gp(FakeGP([Adam, 4, 1e-4]))     # mode 0: 3 dims
+    assert opt is Adam and b == 16 and abs(lr - 1e-4) < 1e-12
+    assert kl == 0.0, "mode 0 kl_portion should report as 0.0, not crash"
+
+    try:
+        fcns.unpack_gp(FakeGP([Adam, 4]))
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised, "unexpected dimensionality must raise"
+
+
+def t_matched_params_roundtrip():
+    """Matched-hyperparameter design: one BO anchor supplies opt/batch/lr for every
+    mode, and each Bayesian mode gets its own kl_portion from a 1-D sweep. Writing
+    those as gp_{mode}.pkl lets the existing final-training / kl-sweep workers consume
+    them unchanged -- and they run in SPAWNED children, so the object must be
+    picklable from model_fcns (not from a notebook cell)."""
+    from skopt import load as skload
+    with tempfile.TemporaryDirectory() as d:
+        fcns.save_matched_params(d, mode=4, optimizer=Adam, batch=32, lr=1e-4, kl_portion=0.01)
+        gp = skload(os.path.join(d, "gp_4.pkl"))
+        opt, b, lr, kl = fcns.unpack_gp(gp)
+        assert opt is Adam and b == 32, (opt, b)
+        assert abs(lr - 1e-4) < 1e-12 and abs(kl - 0.01) < 1e-12
+
+        # mode 0 has no kl dimension
+        fcns.save_matched_params(d, mode=0, optimizer=Adam, batch=32, lr=1e-4, kl_portion=None)
+        gp0 = skload(os.path.join(d, "gp_0.pkl"))
+        assert len(gp0.x) == 3, "mode 0 must have no kl_portion dimension"
+        assert fcns.unpack_gp(gp0)[3] == 0.0
+
+        # batch must round-trip as an EXPONENT (downstream does 2**x[1])
+        assert gp.x[1] == 5, f"batch 32 must be stored as exponent 5, got {gp.x[1]}"
+
+
 if __name__ == "__main__":
     print(f"torch {torch.__version__} | device {DEVICE}\n")
     check("build_net + forward (bayes 0/1/2/3/4)", t_build_and_forward)
@@ -234,6 +480,16 @@ if __name__ == "__main__":
     check("param_summary", t_param_summary)
     check("CLAHE transform", t_clahe)
     check("make_transforms (train/eval, 224/299)", t_make_transforms)
+    check("posterior sigma initialised from weight scale (C1)", t_posterior_sigma_init)
+    check("KL is full-network mean (C3/C4)", t_kl_full_scope_mean)
+    check("mode-0 loss is pure NLL (C5)", t_mode0_loss_is_pure_nll)
+    check("mc_predict per-sample BN + state restore (C6/C7)", t_mc_predict_per_sample_bn)
+    check("validate per-sample BN + state restore (C6)", t_validate_per_sample_bn)
+    check("BN prior_mu defaults to 1.0 (C10)", t_bn_prior_mu)
+    check("seeded_split deterministic (C11)", t_seeded_split)
+    check("fold_split: score fold disjoint from early-stop fold (C13)", t_fold_split_three_way)
+    check("unpack_gp handles mode-0's 3-D search space", t_unpack_gp)
+    check("save_matched_params round-trip (matched-hyperparameter design)", t_matched_params_roundtrip)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)

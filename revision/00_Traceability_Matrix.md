@@ -1,15 +1,31 @@
 # Manuscript 1876601 — Reviewer Traceability Matrix
 
-> # ⛔ SUPERSEDED IN PART — read `03_CRITICAL_code_fix.md` first
+> # ⛔ SUPERSEDED — do not draft from this file
 >
-> This matrix was written before an audit of `model_fcns.py` against the `torchbnn` source. Two claims in it are **false**:
+> **This banner is itself one generation out of date, and so is much of the matrix below.** It names
+> *posterior initialisation* as "the real mechanism." **It is not.** Posterior initialisation was a real
+> defect, but the cause of the fully Bayesian collapse is **BatchNorm**: its running statistics are a
+> function of the weights, and under a weight posterior no stored value is correct. Measured (mode 3, 3
+> seeds, same weights): **0.500** stored / **0.863** batch / **0.800** per-sample.
 >
-> 1. **R1-8 / S-2: "the KL term pulled all ~23M pretrained weights toward zero."** False. `loss_fcn_train` uses `last_layer_only=True`; the KL never touched those weights. The real mechanism is **posterior initialisation** — torchbnn does `weight_log_sigma.fill_(prior_log_sigma)`, and `build_net` constructs with a placeholder σ = 0.1 that nothing overwrites.
-> 2. **R2-1: "hyperparameter selection uses k-fold cross-validation."** False. `select_hyper` does repeated random 90/10 splits (Monte Carlo CV), unseeded.
+> **Current sources of truth:**
+> - **`05_FINDINGS_REGISTER.md`** — the canonical list of everything found.
+> - **`01_Response_to_Reviewers.md`** — the point-by-point response (rewritten 2026-07-11).
+> - **`06_Paper_Change_Map.md`** — where to change what in the manuscript.
 >
-> Also: the **five-level ladder is really two rungs** (mode 1 ≈ 4k probabilistic params; modes 2/3/4 all ≈ 23M, differing by <1%). It cannot answer "how much Bayesian coverage is needed." And the **prior-σ sweep as designed cannot test its own hypothesis** — all three arms initialise the posterior identically at σ = 0.1.
+> **Specific rows below that are FALSE and must not be used:**
+> 1. **R1-8 / S-2: "the KL term pulled all ~23M pretrained weights toward zero."** Retracted —
+>    `loss_fcn_train` used `last_layer_only=True`; the KL never touched those weights. It also cites the
+>    conv weight sd as ≈0.0016, which is wrong by ~20× (the real value is ≈0.031).
+> 2. **R2-1: "hyperparameter selection uses k-fold cross-validation."** False — `select_hyper` does
+>    repeated random 90/10 subsampling (Monte Carlo CV).
+> 3. **R2-3: "the collapse is attributable to the misspecified prior"** and the prior-σ sweep listed as
+>    ✔ done. The sweep was a **no-op** (eight priors → one posterior), and the collapse is BatchNorm.
+> 4. **R2-4 / Open decisions: the bootstrap-substitutes-for-seeds argument.** Withdrawn as unsound — the
+>    bootstrap estimates test-set variance only, and the two components are orthogonal. **Multi-seed is
+>    now committed.**
 >
-> **Do not act on the R1-8, R2-1, or R2-3 rows below until the code fix is applied.**
+> The reviewer→section mapping is still useful; **every mechanism and status claim in it is not.**
 
 **Paper:** Partial Bayesian Approach for Chest X-Ray Image Classification: Balancing Accuracy and Uncertainty
 **Journal:** Frontiers in Artificial Intelligence — Medicine and Public Health
