@@ -77,7 +77,7 @@ Every notebook has its outputs stripped, and the last commit that changed code i
 |---|---|---|
 | **Step 0** | mode-3 sanity run on real data | **PASSED 2026-09-21** (see below) |
 | **E1** | calibration budget, `calib_batches` x `T` | **RUN 2026-09-21** (see below) |
-| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | not run |
+| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **in progress**: v1 abandoned 2026-09-22, restarted as v2 (see below) |
 | **E3** | final grid, 5 modes x 2 CLAHE | not run |
 | **E4** | ⭐ central figure: stored vs per-sample BN per mode | not run |
 | **E5** | multi-seed, 3 seeds x modes 0/1/4 | not run |
@@ -155,9 +155,63 @@ configuration in the grid. That is a lucky draw. Do not quote it.
 
 141 s/epoch for a Bayesian backbone on an A100. E2 as configured (`ITERATIONS=30`, `FOLDS=3`, 20 epochs
 per fold, hardcoded in `select_hyper`) is **30 x 3 x 20 x 141 s = ~70 hours for mode 4 alone**. Mode 0 is
-cheaper (no weight sampling, `val_iter=1`) but still substantial. BO checkpoints through skopt's
-`CheckpointSaver`, so disconnects resume. **Decide the budget before launching.** E1 cannot reduce this:
+cheaper (no weight sampling, `val_iter=1`) but still substantial. **Decide the budget before
+launching.** E1 cannot reduce this:
 validation is a small slice of each epoch, and the cost is the training forward passes.
+
+---
+
+## E2: first attempt (v1) and the resume bug, 2026-09-22
+
+**What happened.** Sessions died after ~3 h, not 24 h. v1 finished 2 evaluations for mode 0 and 1 for
+mode 4. Measured cost per evaluation (3 folds x 20 epochs): mode 0 ~1.6 h, mode 4 ~2.4 h.
+
+**The resume replayed finished work.** On restart, `select_hyper` handed skopt the finished points and
+let it redraw the random initial design, from the same seed, from the start. Mode 0 re-ran point 1
+(SGD, b32, lr 2.110e-03) right after resuming. Reproduced exactly against the Colab logs. Worst case:
+a session that finishes only one evaluation re-runs point 1 forever. Mode 4, at 2.4 h per evaluation
+and ~3 h sessions, was headed there.
+
+**Fixed** in `model_fcns._resumable_bo`, 2026-09-22:
+
+- The initial design is drawn once; a restart skips points already scored. Tested: a search killed
+  after every evaluation visits exactly the same points as one never interrupted.
+- Finished folds of an interrupted evaluation are kept (`fold_cache_{mode}.json`), so a death
+  mid-evaluation loses at most one fold (~47 min for mode 4), not the whole evaluation.
+- Checkpoint writes are atomic.
+- Also fixed: the Step 5 `kl_portion` sweep scored modes 2/3/4 with stored BN statistics (no
+  `calib_loader`), i.e. it would have picked `kl_portion` from a collapsed predictor.
+
+Tests 25/25, including 4 new; each new test fails when its bug is put back.
+
+**Restarted as v2** (`params/clahe_pretrained_empirical_v2/`): `ITERATIONS=20`, `LR_BOUNDS=(1e-6, 1e-1)`
+(was 1e-10: v1 spent 1.6 GPU-hours on lr=4.5e-9, F1 0.46). v1 is kept as a record; do not mix it in.
+
+**For the Methods section**, two things changed and must be described as they now are:
+
+- Acquisition function is **expected improvement**, not skopt's default `gp_hedge`, whose adaptive
+  state cannot survive a restart (a search that depends on when Colab disconnects is not reproducible).
+- The 10-point initial design is **identical for modes 0 and 4** on optimizer / batch / lr. Before,
+  only the first point was shared (C12 was only partly true).
+
+**Decided 2026-09-22: shrunk image cache, from Step 2 on.** The last session was not an A100
+(2 CPUs, ~15 GB GPU), and the cache held full-resolution PNGs, decoded on every training step only to
+be cropped to 224. Measured per image (decode + train augmentation, 1 CPU): **62 ms full resolution vs
+4.3 ms shrunk (~14x)**. 62 ms on 1 core is ~31 ms on Colab's 2, which matches the 23-33 ms per image
+seen in the v1 logs, so decoding, not the GPU, was what set epoch time.
+
+- CLAHE still runs at full resolution; only then is the image shrunk to a 256-px short side (aspect
+  kept, never upscaled). Shrinking first would change the CLAHE output itself.
+- What the model sees differs by ~1 gray level on average (p99 4, max 8, on synthetic X-ray-like
+  images), smaller than the noise training adds on purpose (Gaussian std ~1.8 levels,
+  brightness/contrast jitter up to ~25). Tested: `t_shrunk_cache_matches_full_resolution`.
+- Built once, archived to Drive as one tar (`clahe_cache/clahe_clip3_tile8x8_s256/train.tar`),
+  unpacked to the runtime's local disk each session (`fcns.ensure_local_cache`).
+- Step 0 and Step 1 were measured on the full-resolution cache; every run from Step 2 on uses the
+  shrunk one. **`code_final` must use the same cache** (`ensure_local_cache`, `short_side=256`)
+  when it is rewritten, or the final grid would not match the search that tuned it.
+- For the Methods section: images are CLAHE-processed at native resolution, then downsampled to a
+  256-pixel short side before augmentation.
 
 ---
 

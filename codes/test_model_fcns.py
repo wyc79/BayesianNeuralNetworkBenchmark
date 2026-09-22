@@ -9,7 +9,7 @@ and no real X-ray dataset. Exercises every public function across all modes:
 frequentist (0), FC-only (1), conv-only (2), conv+linear / BN-deterministic (3),
 and fully-Bayesian (4).
 """
-import os, tempfile, traceback
+import os, shutil, tempfile, traceback
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -258,6 +258,213 @@ def t_last_k_blocks_depth_ladder():
         except ValueError:
             raised = True
         assert raised, f"k={bad!r} should raise ValueError"
+
+
+def _bo_space(bayesian, lr_bounds=(1e-6, 1e-1)):
+    from skopt.space import Real, Integer, Categorical
+    from torch.optim import SGD, RMSprop, Adagrad
+    sp = [Categorical([Adam, SGD, RMSprop, Adagrad], name="opt", transform="identity"),
+          Integer(3, 8, name="batch_exp"),
+          Real(lr_bounds[0], lr_bounds[1], "log-uniform", name="lr")]
+    if bayesian:
+        sp.append(Real(1e-4, 0.3, "log-uniform", name="kl_portion"))
+    return sp
+
+
+def _bo_objective(p):
+    """Cheap deterministic stand-in for -F1: a smooth bowl in (batch_exp, log10 lr)."""
+    import math
+    opt_pen = {"Adam": 0.0, "SGD": 0.1, "RMSprop": 0.2, "Adagrad": 0.3}[p[0].__name__]
+    kl_pen = 0.0 if len(p) < 4 else 0.05 * abs(math.log10(p[3]) + 2)
+    return opt_pen + 0.05 * (int(p[1]) - 5) ** 2 + 0.1 * (math.log10(p[2]) + 3) ** 2 + kl_pen
+
+
+def _bo_run(space, ckpt, iterations, crash_after=None):
+    """Run _resumable_bo; if crash_after is set, 'kill the runtime' after that many new
+    evaluations in this call and return how many were done."""
+    class Crash(Exception):
+        pass
+    done = []
+    def obj(p):
+        if crash_after is not None and len(done) >= crash_after:
+            raise Crash()
+        done.append(list(p))
+        return _bo_objective(p)
+    try:
+        res = fcns._resumable_bo(obj, space, iterations, ckpt, seed=79, n_initial_points=10)
+    except Crash:
+        res = None
+    return res, done
+
+
+def t_bo_resume_is_interruption_invariant():
+    """The Colab resume bug: restarts must neither repeat finished points nor change
+    which points get evaluated. A search killed after EVERY evaluation must visit the
+    exact same sequence as one that never stopped (design phase and GP phase)."""
+    N = 14                                             # 10 design + 4 model-guided
+    with tempfile.TemporaryDirectory() as d:
+        ref, _ = _bo_run(_bo_space(4), os.path.join(d, "ref.pkl"), N)
+        ck = os.path.join(d, "killed.pkl")
+        sessions = 0
+        while True:
+            res, done = _bo_run(_bo_space(4), ck, N, crash_after=1)
+            sessions += 1
+            if res is not None:
+                break
+            assert sessions <= N + 1, "search is not making progress across restarts"
+        killed = fcns.load(ck)
+    assert len(ref.x_iters) == N and len(killed.x_iters) == N
+    assert killed.x_iters == ref.x_iters, "an interrupted search visited different points"
+    assert len({tuple(map(str, x)) for x in ref.x_iters[:10]}) == 10, \
+        "initial design contains a repeated point"
+
+
+def t_bo_design_shared_across_modes():
+    """C12: every mode sees the same initial design. Mode 4's extra kl column must not
+    shift mode 0's opt/batch/lr, for ALL initial points, not just the first."""
+    with tempfile.TemporaryDirectory() as d:
+        r0, _ = _bo_run(_bo_space(0), os.path.join(d, "m0.pkl"), 10)
+        r4, _ = _bo_run(_bo_space(4), os.path.join(d, "m4.pkl"), 10)
+    assert [x[:3] for x in r0.x_iters] == [x[:3] for x in r4.x_iters], \
+        "modes 0 and 4 got different initial opt/batch/lr"
+
+
+def t_bo_rejects_foreign_checkpoint():
+    """A checkpoint from a different search space (old lr_bounds, wrong mode) must be
+    refused loudly, not silently mixed into the new search."""
+    import joblib
+    from scipy.optimize import OptimizeResult
+    from torch.optim import SGD
+    with tempfile.TemporaryDirectory() as d:
+        ck = os.path.join(d, "old.pkl")
+        # the real 2026-09-22 mode-0 point #2: lr=4.488e-09, outside lr_bounds (1e-6, 1e-1)
+        joblib.dump(OptimizeResult(x_iters=[[SGD, 7, 4.488e-09]], func_vals=np.array([-0.46])), ck)
+        for space in (_bo_space(0), _bo_space(4)):     # out of bounds; wrong dimensionality
+            raised = False
+            try:
+                _bo_run(space, ck, 12)
+            except ValueError:
+                raised = True
+            assert raised, "foreign checkpoint was accepted"
+
+
+def t_bo_result_contract():
+    """The returned result must work downstream (unpack_gp, gp_{mode}.pkl round-trip),
+    including when iterations < n_initial_points (design only, no GP phase)."""
+    import joblib
+    with tempfile.TemporaryDirectory() as d:
+        for mode, n in ((0, 4), (4, 12)):
+            res, _ = _bo_run(_bo_space(mode), os.path.join(d, f"c{mode}.pkl"), n)
+            assert len(res.x_iters) == n and len(res.func_vals) == n
+            assert res.fun == min(res.func_vals) and res.x == res.x_iters[int(np.argmin(res.func_vals))]
+            path = os.path.join(d, f"gp_{mode}.pkl")
+            joblib.dump(res, path)
+            opt, batch, lr, kl = fcns.unpack_gp(fcns.load(path))
+            assert batch in (8, 16, 32, 64, 128, 256) and 1e-6 <= lr <= 1e-1
+            assert (kl == 0.0) if mode == 0 else (1e-4 <= kl <= 0.3)
+
+
+def _fake_xray_tree(root, sizes=((900, 760), (620, 700), (200, 180))):
+    """ImageFolder tree of X-ray-like JPEGs; the last size is below 256 on purpose."""
+    from PIL import Image
+    rng = np.random.default_rng(0)
+    for cls in ("NORMAL", "PNEUMONIA"):
+        os.makedirs(os.path.join(root, cls), exist_ok=True)
+        for k, (w, h) in enumerate(sizes):
+            y, x = np.mgrid[0:h, 0:w] / max(w, h)
+            a = 0.5 + 0.25 * np.sin(3 * np.pi * x) * np.cos(2 * np.pi * y) \
+                + 0.08 * np.sin(40 * np.pi * y) + 0.05 * rng.standard_normal((h, w))
+            Image.fromarray((np.clip(a, 0, 1) * 255).astype(np.uint8)).convert("RGB") \
+                .save(os.path.join(root, cls, f"{cls}_{k}.jpeg"), quality=92)
+    return root
+
+
+def t_shrunk_clahe_cache():
+    """short_side cache: CLAHE at full resolution THEN shrink; short side 256, aspect kept,
+    never upscaled; stored single-channel but read back as equal-channel RGB; keyed apart
+    from the full-resolution cache, whose old-style marker must still be honoured."""
+    import json
+    from PIL import Image
+    from torchvision import datasets
+    with tempfile.TemporaryDirectory() as d:
+        src = _fake_xray_tree(os.path.join(d, "src", "train"))
+        full = fcns.ensure_clahe_cache(src, os.path.join(d, "c"), verbose=False)
+        small = fcns.ensure_clahe_cache(src, os.path.join(d, "c"), short_side=256, verbose=False)
+        assert full != small and small.endswith(os.path.join("clahe_clip3_tile8x8_s256", "train"))
+        for (path, _), (fpath, _) in zip(datasets.ImageFolder(small).samples,
+                                         datasets.ImageFolder(full).samples):
+            raw, stored = Image.open(fpath), Image.open(path)   # fpath: full-res CLAHE output
+            assert stored.mode == "L", "shrunk cache should be stored single-channel"
+            W, H = raw.size
+            w, h = stored.size
+            if min(W, H) > 256:
+                assert min(w, h) == 256, (W, H, w, h)
+                assert abs(w / h - W / H) < 0.01, "aspect ratio not preserved"
+            else:
+                assert (w, h) == (W, H), "a small image must not be upscaled"
+            # exactly CLAHE-at-full-res then shrink, and lossless through the RGB loader
+            want = fcns._shrink_to_short_side(raw.convert("RGB"), 256)
+            got = datasets.folder.default_loader(path)
+            assert got.mode == "RGB" and np.array_equal(np.asarray(got), np.asarray(want))
+        # a pre-2026-09-22 marker has no short_side key: must still count as a hit
+        mk = os.path.join(full, ".cache_meta.json")
+        meta = json.load(open(mk)); meta.pop("short_side"); json.dump(meta, open(mk, "w"))
+        before = os.path.getmtime(mk)
+        fcns.ensure_clahe_cache(src, os.path.join(d, "c"), verbose=False)
+        assert os.path.getmtime(mk) == before, "old full-resolution cache was rebuilt"
+
+
+def t_shrunk_cache_matches_full_resolution():
+    """What the model sees from the shrunk cache must match the full-resolution path to
+    within a couple of gray levels -- well under the noise training adds on purpose
+    (Gaussian std ~1.8 levels; brightness/contrast jitter up to ~25)."""
+    import torch
+    from torchvision import datasets
+    with tempfile.TemporaryDirectory() as d:
+        src = _fake_xray_tree(os.path.join(d, "src", "train"), sizes=((1300, 1100), (900, 1000)))
+        full = datasets.ImageFolder(fcns.ensure_clahe_cache(src, os.path.join(d, "c"), verbose=False))
+        small = datasets.ImageFolder(fcns.ensure_clahe_cache(src, os.path.join(d, "c"),
+                                                             short_side=256, verbose=False))
+        ev = fcns.make_transforms(size=224, train=False, precomputed_clahe=True)
+        levels = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1) * 255
+        diff = torch.cat([((ev(full[i][0]) - ev(small[i][0])) * levels).abs().flatten()
+                          for i in range(len(full))])
+        assert diff.mean() < 2.0 and diff.quantile(0.99) < 8.0, \
+            f"shrunk cache drifts from full resolution: mean {diff.mean():.2f}, p99 {diff.quantile(0.99):.1f}"
+        tr = fcns.make_transforms(size=224, train=True, precomputed_clahe=True)
+        assert tr(small[0][0]).shape == (3, 224, 224)
+
+
+def t_local_cache_archive_roundtrip():
+    """ensure_local_cache: builds once and archives; a fresh runtime (empty local disk)
+    restores from the archive WITHOUT rebuilding; a changed source is rebuilt and
+    re-archived."""
+    import hashlib
+    from PIL import Image
+    def digest(root):
+        return {os.path.relpath(os.path.join(dp, f), root):
+                hashlib.md5(open(os.path.join(dp, f), "rb").read()).hexdigest()
+                for dp, _, fs in os.walk(root) for f in fs}
+    with tempfile.TemporaryDirectory() as d:
+        src = _fake_xray_tree(os.path.join(d, "src", "train"))
+        drive, local = os.path.join(d, "drive"), os.path.join(d, "local")
+        out = fcns.ensure_local_cache(src, drive, local, verbose=False)
+        archive = os.path.join(drive, "clahe_clip3_tile8x8_s256", "train.tar")
+        assert os.path.exists(archive) and out.startswith(local)
+        first, archived_at = digest(out), os.path.getmtime(archive)
+
+        shutil.rmtree(local)                                   # a new Colab runtime
+        out2 = fcns.ensure_local_cache(src, drive, local, verbose=False)
+        assert digest(out2) == first, "restored cache differs from the original"
+        assert os.path.getmtime(archive) == archived_at, "restore re-archived needlessly"
+        assert os.path.getmtime(os.path.join(out2, ".cache_meta.json")) < archived_at, \
+            "cache was rebuilt instead of restored from the archive"
+
+        Image.open(os.path.join(src, "NORMAL", "NORMAL_0.jpeg")) \
+            .save(os.path.join(src, "NORMAL", "NORMAL_extra.jpeg"))     # source changed
+        out3 = fcns.ensure_local_cache(src, drive, local, verbose=False)
+        assert len(digest(out3)) == len(first) + 1, "new source image not picked up"
+        assert os.path.getmtime(archive) > archived_at, "stale archive was not refreshed"
 
 
 def t_save_load_roundtrip():
@@ -570,6 +777,13 @@ if __name__ == "__main__":
     check("unpack_gp handles mode-0's 3-D search space", t_unpack_gp)
     check("save_matched_params round-trip (matched-hyperparameter design)", t_matched_params_roundtrip)
     check("depth-ordered ladder: last-k blocks nested + monotone (1.5/M9/R2-3)", t_last_k_blocks_depth_ladder)
+    check("BO resume: killed after every eval == never interrupted", t_bo_resume_is_interruption_invariant)
+    check("BO initial design shared by modes 0 and 4 (C12)", t_bo_design_shared_across_modes)
+    check("BO refuses a checkpoint from a different search space", t_bo_rejects_foreign_checkpoint)
+    check("BO result works with unpack_gp / gp_{mode}.pkl", t_bo_result_contract)
+    check("shrunk CLAHE cache: CLAHE first, short side 256, lossless read-back", t_shrunk_clahe_cache)
+    check("shrunk cache matches full resolution within ~1 gray level", t_shrunk_cache_matches_full_resolution)
+    check("local cache: archive once, restore without rebuild, refresh when stale", t_local_cache_archive_roundtrip)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)

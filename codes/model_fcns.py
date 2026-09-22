@@ -4,6 +4,7 @@ import math
 import torch
 
 import tqdm
+import json
 import time
 import shutil
 import tempfile
@@ -1217,10 +1218,11 @@ def evaluate_uq(model, loader, device, mc_samples=50, num_classes=2,
 
 #### selecting the best hyper parameter
 
-from skopt import gp_minimize, dump, load
+import joblib
+from scipy.optimize import OptimizeResult
+from skopt import Optimizer, dump, load
 from skopt.space import Real, Integer, Categorical
-from skopt.utils import use_named_args
-from skopt.callbacks import CheckpointSaver
+from skopt.utils import use_named_args, cook_estimator, normalize_dimensions
 import functools
 # import multiprocessing 
 import torch.multiprocessing as mp
@@ -1332,10 +1334,95 @@ def fold_split(dataset, seed, es_frac=0.1, score_frac=0.1):
     return seeded_split(dataset, [n_train, n_es, n_score], seed=seed)
 
 
+def _resumable_bo(objective, space, iterations, ckpt_path, seed,
+                  n_initial_points=10, x0=None, before_eval=None):
+    """Bayesian optimisation over `space` that can be killed at any point and resumed.
+
+    Every finished evaluation is checkpointed atomically to `ckpt_path`. Calling this
+    again with the same arguments continues the SAME search: the next point proposed
+    depends only on (seed, space, the points already scored), never on when or how
+    often the runtime died.
+
+    Why this replaces a plain gp_minimize(x0=..., y0=...) resume: skopt re-seeds its
+    RNG on every call and draws the random initial design one point at a time, so
+    each restart redrew that design FROM THE START and re-evaluated points already
+    done. A session that finished only one evaluation before dying re-evaluated
+    point #1 on every restart, forever. (Reproduced exactly against the 2026-09-22
+    Colab logs, where mode 0 re-ran SGD/b32/lr=2.110e-03 after resuming.)
+
+    Initial design: drawn ONCE, in a single call, and a restart skips design points
+    already in the checkpoint instead of replaying them. Space.rvs draws column by
+    column, so every mode gets the SAME opt/batch/lr for all initial points -- a
+    Bayesian mode's extra kl_portion column is drawn last and cannot shift the
+    others. (Point-by-point draws interleaved the kl column, so modes 0 and 4 used to
+    share only their first initial point.)
+
+    Model-guided phase: one proposal per step from a fresh skopt Optimizer fitted to
+    every point so far, seeded from the number of points already scored. acq_func is
+    expected improvement ("EI") rather than gp_minimize's default "gp_hedge":
+    gp_hedge adapts a portfolio across iterations, that state cannot survive a
+    restart, and a search whose behaviour depends on when Colab disconnects cannot be
+    reproduced.
+
+    Returns an OptimizeResult with x, fun, x_iters, func_vals (unpack_gp-compatible).
+    """
+    dims = normalize_dimensions(space)   # the transform the GP expects; also fixes how
+                                         # rvs maps seeds to values, so it must come first
+    design = [list(p) for p in (x0 or [])]
+    design += dims.rvs(n_samples=min(n_initial_points, iterations), random_state=seed)
+    design = design[:iterations]
+
+    xs, ys = [], []
+    if os.path.exists(ckpt_path):
+        prev = load(ckpt_path)
+        xs = [list(p) for p in prev.x_iters]
+        ys = [float(v) for v in prev.func_vals]
+        foreign = [p for p in xs if len(p) != len(dims.dimensions) or p not in dims]
+        if foreign:
+            raise ValueError(
+                f"{ckpt_path} holds {len(foreign)} point(s) outside the current search "
+                f"space, e.g. {foreign[0]}. It was written under a different search "
+                "configuration (search space, lr_bounds, or the pre-fix resume). Point "
+                "param_folder somewhere new rather than mixing two searches.")
+        print(f"[INFO] resuming from checkpoint: {len(xs)}/{iterations} done", flush=True)
+
+    def _evaluate(p):
+        if before_eval is not None:
+            before_eval(len(xs) + 1)
+        y = float(objective(p))
+        xs.append(list(p)); ys.append(y)
+        tmp = f"{ckpt_path}.tmp"
+        joblib.dump(OptimizeResult(x_iters=xs, func_vals=np.array(ys)), tmp)
+        os.replace(tmp, ckpt_path)       # atomic: a kill mid-write cannot corrupt it
+
+    for p in design:                     # initial design, minus what is already done
+        if len(xs) >= iterations:
+            break
+        if list(p) not in xs:
+            _evaluate(p)
+
+    while len(xs) < iterations:          # model-guided phase
+        rng = np.random.RandomState(seed + len(xs))
+        est = cook_estimator("GP", space=dims, noise="gaussian",
+                             random_state=rng.randint(0, np.iinfo(np.int32).max))
+        opt = Optimizer(dims, est, n_initial_points=0, acq_func="EI",
+                        acq_optimizer="auto", random_state=rng,
+                        acq_func_kwargs={"xi": 0.01, "kappa": 1.96},
+                        acq_optimizer_kwargs={"n_points": 10000,
+                                              "n_restarts_optimizer": 5, "n_jobs": 1})
+        opt.tell(xs, ys)
+        _evaluate(opt.ask())
+
+    best = int(np.argmin(ys))
+    return OptimizeResult(x=xs[best], fun=ys[best], x_iters=xs,
+                          func_vals=np.array(ys), space=dims)
+
+
 def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
                 random_state = 79, param_folder=None, num_workers=12, plot=False, x0=None,
                 pretrained_prior=False, prior_sigma="empirical", bn_prior_sigma=1.0,
-                lr_bounds=(10**-10, 10**-1), es_frac=0.1, score_frac=0.1):
+                lr_bounds=(10**-10, 10**-1), es_frac=0.1, score_frac=0.1,
+                n_initial_points=10):
     # NOTE: `train_portion` is gone. Each fold is now split THREE ways
     # (train / early-stop / score) by es_frac + score_frac -- see fold_split and C13.
     # NOTE: x0 format changed -- the search space's 2nd dimension is now the
@@ -1352,7 +1439,6 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
     class_weight = 1/count
     print(f"Set sample weights: {class_weight}")
     startTime = time.time()
-    i_iter = 0
     val_iter = 4
     if not bayesian:
         val_iter = 1
@@ -1383,22 +1469,52 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
         #   capped: kl_portion > ~0.3 makes the KL term dominate and the Bayesian
         #   weights diverge (f1=0), so the search wastes iterations.
 
+    # Fold-level resume. One mode-4 evaluation is 3 folds x ~47 min on Colab, and a
+    # runtime that dies mid-evaluation used to throw away every finished fold. Each
+    # fold's score is now saved as soon as it exists, keyed by the exact point and
+    # fold configuration. This is only sound because _resumable_bo re-proposes
+    # bit-identical points after a restart; if a proposal ever differs (different
+    # hardware, different library version) the key misses and the fold is simply
+    # re-run, never wrongly reused.
+    fold_cache_path = os.path.join(param_folder, f"fold_cache_{bayesian}.json")
+
+    def _read_fold_cache():
+        try:
+            with open(fold_cache_path) as f:
+                return json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return {}
+
+    def _write_fold_score(key, i, score):
+        cache = _read_fold_cache()
+        cache.setdefault(key, {})[str(i)] = list(score)
+        tmp = f"{fold_cache_path}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, fold_cache_path)
+
     @use_named_args(space)
     def objective(**params):
-        nonlocal i_iter
-        i_iter += 1
         startTime_kernel = time.time()
         opt, lr = params["opt"], params["lr"]
         kl_portion = params.get("kl_portion", 0.0)   # mode 0: no KL dimension
         batch = 2 ** int(params["batch_exp"])
-        print("")
-        print(f"[INFO] Combination: {i_iter}/{iterations} | mode={bayesian}")
-        print(f"opt: {opt.__name__}, batch size: {batch}, lr: {lr:.4f}, kl_portion: {kl_portion:.4f}")
+        # %.3e, not %.4f: the old format printed every lr below 5e-5 as "0.0000"
+        print(f"opt: {opt.__name__}, batch size: {batch}, lr: {lr:.3e}, kl_portion: {kl_portion:.3e}")
 
         all_loss = []
         all_acc = []
         all_f1 = []
+        point_key = repr((opt.__name__, int(params["batch_exp"]), float(lr), float(kl_portion),
+                          folds, random_state, es_frac, score_frac))
+        saved_folds = _read_fold_cache().get(point_key, {})
         for i in range(folds):
+            if str(i) in saved_folds:
+                s_loss, s_acc, s_f1 = saved_folds[str(i)]
+                print(f"[PROGRESS] Fold {i+1}, score_loss: {s_loss:.4f}, score_acc: {s_acc:.4f}, "
+                      f"score_f1: {s_f1:.4f} (finished in an earlier session; reused)")
+                all_loss += [s_loss]; all_acc += [s_acc]; all_f1 += [s_f1]
+                continue
             fold_start = time.time()
             model, _ = build_net(bayesian=bayesian, num_classes=num_classes, inplace=True, pretrained_prior=pretrained_prior,
                                  prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma)
@@ -1450,6 +1566,7 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
                 shutil.rmtree(ckpt_dir, ignore_errors=True)
 
             print(f"[PROGRESS] Fold {i+1}, score_loss: {s_loss:.4f}, score_acc: {s_acc:.4f}, score_f1: {s_f1:.4f}, time: {time.time()-fold_start:.1f}s")
+            _write_fold_score(point_key, i, (s_loss, s_acc, s_f1))
             all_loss += [s_loss]
             all_acc += [s_acc]
             all_f1 += [s_f1]
@@ -1469,12 +1586,6 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
         print("")
         return -mean_f1
 
-    # Incremental checkpoint -> resume. CheckpointSaver dumps the FULL skopt state
-    # (every evaluated point + score) to checkpoint_{mode}.pkl after each iteration,
-    # so a Colab disconnect mid-search loses nothing. On restart, reload the points
-    # and continue for the remaining iterations -- so just re-run the cell and it
-    # picks up where it stopped. (store_objective=False: don't pickle the closure /
-    # dataset, only the search state.)
     # ONE search seed for every mode. This previously read
     #     search_seed = random_state + bayesian
     # to "decorrelate" the per-mode searches -- which means each mode searched from a
@@ -1484,30 +1595,14 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
     # were held constant" was false. Every mode now sees the same initial design.
     search_seed = random_state
     ckpt_path = os.path.join(param_folder, f"checkpoint_{bayesian}.pkl")
-    saver = CheckpointSaver(ckpt_path, store_objective=False)
-    x0_resume, y0_resume, n_done = x0, None, 0
-    if os.path.exists(ckpt_path):
-        prev = load(ckpt_path)
-        x0_resume, y0_resume = prev.x_iters, list(prev.func_vals)
-        n_done = len(prev.func_vals)
-        print(f"[INFO] resuming mode {bayesian} from checkpoint: {n_done}/{iterations} done")
-    remaining = iterations - n_done
-    i_iter = n_done                       # continue the printed Combination count
-    if remaining > 0:
-        # On resume, x0_resume/y0_resume already supply the completed evaluations,
-        # so the initial random-exploration budget is (partly) spent. skopt still
-        # requires n_calls >= n_initial_points (default 10) and, since y0 is given,
-        # counts none of x0 toward it -- so once remaining < 10 (e.g. mode 0 with
-        # 29/30 done -> n_calls=1) it raises "Expected n_calls >= 10". Shrink
-        # n_initial_points by the number already done so the remaining calls go
-        # straight to the GP surrogate; clamps to 0 once >=10 points exist.
-        n_initial = max(0, 10 - n_done)
-        gp = gp_minimize(objective, space, n_calls=remaining, x0=x0_resume,
-                         y0=y0_resume, random_state=search_seed, callback=[saver],
-                         n_initial_points=n_initial)
-    else:
-        print(f"[INFO] mode {bayesian} already complete ({n_done} iters); skipping search")
-        gp = load(ckpt_path)
+    # Checkpointed after every evaluation, so a Colab disconnect loses at most the one
+    # in flight: re-run the cell and it resumes. See _resumable_bo for why this is not
+    # a plain gp_minimize(x0=..., y0=...) any more.
+    gp = _resumable_bo(
+        objective, space, iterations, ckpt_path, search_seed,
+        n_initial_points=n_initial_points, x0=x0,
+        before_eval=lambda k: print(f"\n[INFO] Combination: {k}/{iterations} | mode={bayesian}",
+                                    flush=True))
     with open(os.path.join(param_folder, f"param_{bayesian}.txt"), 'w') as f:
         f.write(f"Optimizer: {gp.x[0].__name__}\n")
         f.write(f"Batch size: {2 ** gp.x[1]}\n")
@@ -1525,8 +1620,8 @@ def select_hyper(dataset, bayesian=0, iterations = 20, folds = 4,
     if plot:
         plot_convergence(gp)
 
-    dump(gp, os.path.join(param_folder, f"gp_{bayesian}.pkl"), store_objective=False)
-    # load with: load('result.pkl')
+    joblib.dump(gp, os.path.join(param_folder, f"gp_{bayesian}.pkl"))
+    # load with: load('gp_{mode}.pkl')  (skopt.load is joblib.load)
     return gp
 
 
@@ -1738,7 +1833,7 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
                      data_root, clahe_cache_root, sweep_clahe=False, val_per_class=50,
                      num_classes=2, train_prior="empirical", bn_prior_sigma=1.0,
                      epochs=15, mc_samples=20, size=224, device=None,
-                     force=False, ckpt_every=1):
+                     force=False, ckpt_every=1, calib_batches=2, cache_short_side=None):
     """Top-level worker for the KL-portion sensitivity sweep: train ONE (mode, kl)
     job -- holding the mode's BO-selected opt/batch/lr fixed and overriding only
     kl_portion -- then measure calibration + posterior collapse and write the
@@ -1801,7 +1896,8 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
 
     # dataset + balanced val split (same seed 79 as final training)
     cache_train = ensure_clahe_cache(os.path.join(data_root, 'train'),
-                                     clahe_cache_root, use_clahe=sweep_clahe)
+                                     clahe_cache_root, use_clahe=sweep_clahe,
+                                     short_side=cache_short_side)
     train_transform = make_transforms(clahe=sweep_clahe, size=size, train=True, precomputed_clahe=True)
     eval_transform = make_transforms(clahe=sweep_clahe, size=size, train=False, precomputed_clahe=True)
     train_full = datasets.ImageFolder(cache_train, transform=train_transform)
@@ -1834,7 +1930,12 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
     if diverged:
         acc = f1 = ece = ent = float("nan")   # non-finite weights can fault CUDA -> skip MC
     else:
-        probs_mc, labels = mc_predict(model, val_loader, dev, mc_samples=mc_samples)
+        # calib_loader is REQUIRED for a Bayesian backbone (modes 2/3/4): without it
+        # mc_predict falls back to BatchNorm's stored statistics, the model predicts
+        # one class for every image, and the kl_portion chosen from these numbers
+        # would be picked from a collapsed predictor. (Mode 1 ignores it.)
+        probs_mc, labels = mc_predict(model, val_loader, dev, mc_samples=mc_samples,
+                                      calib_loader=train_loader, calib_batches=calib_batches)
         mean_probs = probs_mc.mean(0)
         acc = m_accuracy(labels, mean_probs)
         f1 = m_f1(labels, mean_probs)
@@ -2061,8 +2162,28 @@ def make_transforms(clahe=True, size=224, train=True, resize=None, precomputed_c
     ])
 
 
+def _clahe_cache_tag(use_clahe, clip_limit, tile_grid_size, short_side=None):
+    tag = (f"{'clahe' if use_clahe else 'gray'}"
+           f"_clip{clip_limit:g}_tile{tile_grid_size[0]}x{tile_grid_size[1]}")
+    return tag + (f"_s{short_side}" if short_side else "")
+
+
+def _shrink_to_short_side(img, short_side):
+    """Downscale so the shorter side is `short_side`, keeping the aspect ratio. Never upscales.
+
+    BILINEAR because that is what the live pipeline uses (RandomResizedCrop / Resize), so the
+    only change from the full-resolution path is two antialiased bilinear downsamples in place
+    of one."""
+    w, h = img.size
+    if min(w, h) <= short_side:
+        return img
+    k = short_side / min(w, h)
+    return img.resize((max(1, round(w * k)), max(1, round(h * k))),
+                      getattr(Image, "Resampling", Image).BILINEAR)
+
+
 def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
-                       tile_grid_size=(8, 8), force=False, verbose=True):
+                       tile_grid_size=(8, 8), force=False, verbose=True, short_side=None):
     """Precompute the CLAHE (or grayscale-only) version of an ImageFolder tree
     ONCE and cache it to disk, so the expensive per-image OpenCV CLAHE op does not
     rerun every epoch / every run.
@@ -2084,10 +2205,19 @@ def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
     Note: the cache stores BOTH variants separately (use_clahe True vs False) under
     distinct subdirs, matching a benchmark that compares CLAHE vs original -- call
     once per variant.
+
+    short_side: also shrink each image so its shorter side is this many pixels (see
+    _shrink_to_short_side). The full-resolution cache made every training step decode a
+    full-size PNG only to crop it to 224, which is what dominated epoch time on Colab.
+    CLAHE still runs at FULL resolution first -- its output depends on image size, so
+    shrinking before it would change the contrast enhancement, not just the resolution.
+    Shrunk images are stored single-channel: CLAHE writes the same gray value to all
+    three channels, and ImageFolder's loader converts back to RGB on read, so this is
+    lossless and a third of the bytes to read and decode. Keyed separately (tag suffix
+    _s<short_side>), so it never collides with the full-resolution cache.
     """
     import json
-    tag = (f"{'clahe' if use_clahe else 'gray'}"
-           f"_clip{clip_limit:g}_tile{tile_grid_size[0]}x{tile_grid_size[1]}")
+    tag = _clahe_cache_tag(use_clahe, clip_limit, tile_grid_size, short_side)
     split = os.path.basename(os.path.normpath(src_root))
     cache_dir = os.path.join(cache_root, tag, split)
     marker = os.path.join(cache_dir, ".cache_meta.json")
@@ -2104,14 +2234,16 @@ def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
     n_src = len(src_imgs)
 
     meta = {"use_clahe": bool(use_clahe), "clip_limit": clip_limit,
-            "tile_grid_size": list(tile_grid_size), "n_images": n_src}
+            "tile_grid_size": list(tile_grid_size), "n_images": n_src,
+            "short_side": short_side}
     if (not force) and os.path.exists(marker):
         try:
             old = json.load(open(marker))
             if (old.get("n_images") == n_src
                     and old.get("use_clahe") == bool(use_clahe)
                     and old.get("clip_limit") == clip_limit
-                    and list(old.get("tile_grid_size", [])) == list(tile_grid_size)):
+                    and list(old.get("tile_grid_size", [])) == list(tile_grid_size)
+                    and old.get("short_side") == short_side):   # absent in old markers == None
                 if verbose:
                     print(f"[CLAHE cache] hit ({n_src} imgs) -> {cache_dir}")
                 return cache_dir
@@ -2129,7 +2261,10 @@ def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
         if (not force) and os.path.exists(out_path):
             continue  # resume a partial build
         img = Image.open(os.path.join(src_root, cls, fn)).convert("RGB")
-        clahe(img).save(out_path)
+        out = clahe(img)
+        if short_side:
+            out = _shrink_to_short_side(out, short_side).convert("L")
+        out.save(out_path)
         if verbose and (k + 1) % 500 == 0:
             print(f"  {k + 1}/{n_src} ...")
     with open(marker, "w") as f:
@@ -2137,6 +2272,63 @@ def ensure_clahe_cache(src_root, cache_root, use_clahe=True, clip_limit=3.0,
     if verbose:
         print(f"[CLAHE cache] done in {time.time() - t0:.1f}s -> {cache_dir}")
     return cache_dir
+
+
+def ensure_local_cache(src_root, archive_root, local_root, use_clahe=True, short_side=256,
+                       clip_limit=3.0, tile_grid_size=(8, 8), verbose=True):
+    """Return a copy of the (shrunk) CLAHE cache on this machine's LOCAL disk.
+
+    For Colab: reading thousands of small files through the Drive mount is slow, and local
+    disk is wiped with every runtime. So the cache is built once, stored on Drive as ONE tar
+    archive (a single large file is the fast way to move data off Drive), and unpacked to
+    local disk at the start of each session:
+
+      1. already on local disk this session       -> use it
+      2. an archive from an earlier session exists -> copy + unpack it (about a minute)
+      3. neither                                   -> build it locally (one-time, ~10 min),
+                                                      then archive it to Drive for next time
+
+    The result is still validated by ensure_clahe_cache against the source image count and
+    parameters; if the source changed it is rebuilt and re-archived.
+    """
+    import tarfile
+    tag = _clahe_cache_tag(use_clahe, clip_limit, tile_grid_size, short_side)
+    split = os.path.basename(os.path.normpath(src_root))
+    local_dir = os.path.join(local_root, tag, split)
+    archive = os.path.join(archive_root, tag, f"{split}.tar")
+
+    if not os.path.exists(os.path.join(local_dir, ".cache_meta.json")) and os.path.exists(archive):
+        t0 = time.time()
+        tmp = f"{local_dir}.unpacking"
+        shutil.rmtree(tmp, ignore_errors=True)
+        shutil.rmtree(local_dir, ignore_errors=True)
+        os.makedirs(tmp)
+        with tarfile.open(archive) as tf:
+            try:
+                tf.extractall(tmp, filter="data")
+            except TypeError:                     # Python without the extraction-filter API
+                tf.extractall(tmp)
+        os.replace(tmp, local_dir)                # only a complete unpack becomes visible
+        if verbose:
+            print(f"[local cache] unpacked {archive} in {time.time() - t0:.0f}s")
+
+    out = ensure_clahe_cache(src_root, local_root, use_clahe=use_clahe, clip_limit=clip_limit,
+                             tile_grid_size=tile_grid_size, short_side=short_side,
+                             verbose=verbose)
+
+    # Archive when there is none, or when the local copy was (re)built after the archive.
+    marker = os.path.join(out, ".cache_meta.json")
+    if not os.path.exists(archive) or os.path.getmtime(marker) > os.path.getmtime(archive):
+        t0 = time.time()
+        os.makedirs(os.path.dirname(archive), exist_ok=True)
+        tmp = f"{archive}.tmp"
+        with tarfile.open(tmp, "w") as tf:
+            tf.add(out, arcname=".")
+        os.replace(tmp, archive)
+        if verbose:
+            print(f"[local cache] archived to {archive} "
+                  f"({os.path.getsize(archive) / 2**20:.0f} MB, {time.time() - t0:.0f}s)")
+    return out
 
 
 if __name__ == "__main__":
