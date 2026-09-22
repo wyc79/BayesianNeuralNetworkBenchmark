@@ -181,6 +181,85 @@ def t_evaluate_uq():
     assert abs(d) < 1e-9 and 0.0 <= pval <= 1.0
 
 
+def t_last_k_blocks_depth_ladder():
+    """to_bnn_last_k_blocks: depth-ordered coverage (1.5 / O5 / M9 / R2-3).
+
+    Checks the properties the paper actually rests on: the ladder is NESTED
+    (k=0 is exactly mode 1, each k a superset of k-1), coverage is MONOTONE in k,
+    only the LAST k blocks are converted, and k=all reproduces mode 3.
+    """
+    import math
+    blocks = fcns._residual_blocks(fcns.net_structure(weights=None))
+    n_blocks = len(blocks)
+    assert n_blocks == 16, f"expected 16 ResNet-50 blocks, got {n_blocks}"
+
+    def bayes_conv_paths(net):
+        return {n for n, m in net.named_modules() if m.__class__.__name__ == "BayesConv2d"}
+
+    # k=0 (head only) must equal mode 1 exactly
+    net_k0, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES, last_k_blocks=0)
+    net_m1, _ = fcns.build_net(bayesian=1, weights=None, num_classes=NUM_CLASSES)
+    assert fcns.bayes_param_count(net_k0) == fcns.bayes_param_count(net_m1), \
+        "k=0 should reproduce mode 1 (head only)"
+    assert not bayes_conv_paths(net_k0), "k=0 must leave every conv deterministic"
+    assert not fcns._has_bayes_backbone(net_k0), "k=0 backbone must stay deterministic"
+
+    # monotone coverage, and strict nesting of the converted set
+    counts, prev_paths = [], set()
+    for k in (0, 1, 2, 3):
+        net, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES, last_k_blocks=k)
+        counts.append(fcns.bayes_param_count(net))
+        paths = bayes_conv_paths(net)
+        assert prev_paths <= paths, f"k={k} is not a superset of k={k-1}"
+        if k:
+            assert len(paths) > len(prev_paths), f"k={k} added no Bayesian conv"
+            assert fcns._has_bayes_backbone(net), f"k={k} must trip the per-sample BN path"
+        prev_paths = paths
+        # the converted blocks must be the LAST k, counted from the output side
+        expected_prefixes = tuple(p for _, _, p in blocks[n_blocks - k:]) if k else ()
+        for p in paths:
+            assert p.startswith(expected_prefixes), f"k={k}: converted {p}, not among the last {k}"
+    assert counts == sorted(counts) and len(set(counts)) == len(counts), \
+        f"coverage not strictly increasing in k: {counts}"
+
+    # k = all blocks reproduces mode 3 (conv + linear Bayesian, BN deterministic)
+    net_all, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES,
+                                last_k_blocks=n_blocks)
+    net_m3, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES)
+    # mode 3 also converts the stem conv (conv1), which is outside every block
+    assert bayes_conv_paths(net_m3) - bayes_conv_paths(net_all) == {"conv1"}, \
+        "k=all should differ from mode 3 only by the stem conv"
+
+    # posterior sigma is initialised on this path too (C1 must not regress)
+    for m in net_all.modules():
+        if hasattr(m, "weight_log_sigma"):
+            assert abs(m.weight_log_sigma.detach().mean().item() - math.log(0.1)) > 1e-3, \
+                "posterior sigma left at the construction placeholder on the depth path"
+            break
+
+    # bayes_bn=True reaches BatchNorm inside the selected blocks only
+    net_bn = fcns.to_bnn_last_k_blocks(fcns.net_structure(weights=None), 2, bayes_bn=True)
+    bn_paths = {n for n, m in net_bn.named_modules()
+                if m.__class__.__name__ == "BayesBatchNorm2d"}
+    assert bn_paths, "bayes_bn=True converted no BatchNorm"
+    last2 = tuple(p for _, _, p in blocks[n_blocks - 2:])
+    assert all(p.startswith(last2) for p in bn_paths), "Bayesian BN outside the last 2 blocks"
+
+    # forward pass works, and bad k is rejected
+    net_k2, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES, last_k_blocks=2)
+    net_k2.eval()
+    with torch.no_grad():
+        out = net_k2(torch.rand(2, 3, IMG, IMG))
+    assert out.shape == (2, NUM_CLASSES), out.shape
+    for bad in (-1, n_blocks + 1, 1.5, True):
+        raised = False
+        try:
+            fcns.to_bnn_last_k_blocks(fcns.net_structure(weights=None), bad)
+        except ValueError:
+            raised = True
+        assert raised, f"k={bad!r} should raise ValueError"
+
+
 def t_save_load_roundtrip():
     net, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES)
     with tempfile.TemporaryDirectory() as d:
@@ -490,6 +569,7 @@ if __name__ == "__main__":
     check("fold_split: score fold disjoint from early-stop fold (C13)", t_fold_split_three_way)
     check("unpack_gp handles mode-0's 3-D search space", t_unpack_gp)
     check("save_matched_params round-trip (matched-hyperparameter design)", t_matched_params_roundtrip)
+    check("depth-ordered ladder: last-k blocks nested + monotone (1.5/M9/R2-3)", t_last_k_blocks_depth_ladder)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)

@@ -1,4 +1,5 @@
 import os
+import copy
 import math
 import torch
 
@@ -41,7 +42,7 @@ net_structure = resnet50  # backbone
 
 def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False,
               prior_sigma="empirical", bn_prior_sigma=1.0, bn_prior_mu=1.0,
-              posterior_init_scale=1.0, bn_posterior_sigma=0.01):
+              posterior_init_scale=1.0, bn_posterior_sigma=0.01, last_k_blocks=None):
     """prior_sigma sets the Gaussian prior std for Bayesian Conv2d/Linear weights.
     Pass a float for a single global value, or a string for a per-layer scale:
       * "empirical" (default): each layer's prior std = std of its weight_mu --
@@ -53,6 +54,12 @@ def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretr
     bn_prior_sigma is the (separate, typically looser) std for Bayesian BatchNorm
     in the fully-Bayesian mode. Pass prior_sigma=0.1 to restore the original
     fixed-prior behavior.
+
+    last_k_blocks selects the DEPTH-ordered ladder instead of the layer-type modes:
+    the last k residual blocks plus the head become Bayesian and everything earlier
+    stays deterministic (see to_bnn_last_k_blocks). It overrides `bayesian` for
+    structure; `bayesian == 4` is still read, to decide whether BatchNorm's affine
+    parameters go Bayesian too. last_k_blocks=0 reproduces mode 1.
 
     posterior_init_scale / bn_posterior_sigma control the VARIATIONAL POSTERIOR
     scale, which is a separate quantity from the prior and must be set explicitly
@@ -67,7 +74,12 @@ def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretr
     ps = 0.1 if str_prior else prior_sigma
     net = net_structure(weights=weights)
     net.fc = nn.Sequential(nn.Linear(net.fc.in_features, num_classes), nn.LogSoftmax(1))
-    if bayesian == 1:
+    if last_k_blocks is not None:
+        net = to_bnn_last_k_blocks(net, last_k_blocks, inplace=inplace,
+                                   pretrained_prior=pretrained_prior, prior_sigma=ps,
+                                   include_head=True, bayes_bn=(bayesian == 4),
+                                   bn_prior_sigma=bn_prior_sigma, bn_prior_mu=bn_prior_mu)
+    elif bayesian == 1:
         net = to_bnn_partial(net, inplace=inplace, pretrained_prior=pretrained_prior, prior_sigma=ps)
     elif bayesian == 2:
         net = to_bnn_conv_only(net, inplace=inplace, pretrained_prior=pretrained_prior, prior_sigma=ps)
@@ -76,7 +88,7 @@ def build_net(bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretr
     elif bayesian == 4:
         net = to_bnn(net, inplace=inplace, pretrained_prior=pretrained_prior,
                      prior_sigma=ps, bn_prior_sigma=bn_prior_sigma, bn_prior_mu=bn_prior_mu)
-    is_bayes = bayesian in (1, 2, 3, 4)
+    is_bayes = (last_k_blocks is not None) or bayesian in (1, 2, 3, 4)
     # Runs after the transforms (and thus after set_pretrained_prior, called
     # inside them) by design: the per-layer sigma override must win over the
     # construction-time scalar without disturbing the prior-mean buffers.
@@ -99,7 +111,7 @@ def save_net(net, path):
 
 def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, pretrained_prior=False,
              prior_sigma="empirical", bn_prior_sigma=1.0,
-             posterior_init_scale=1.0, bn_posterior_sigma=0.01):
+             posterior_init_scale=1.0, bn_posterior_sigma=0.01, last_k_blocks=None):
     # weight_log_sigma IS in state_dict (it is a Parameter), so the posterior init
     # here is immediately overwritten by load_state_dict. prior_sigma is NOT
     # (plain attribute) -- that is why it must be reconstructed.
@@ -107,7 +119,7 @@ def load_net(path, bayesian=0, weights='DEFAULT', num_classes=2, inplace=False, 
                        inplace=inplace, pretrained_prior=pretrained_prior,
                        prior_sigma=prior_sigma, bn_prior_sigma=bn_prior_sigma,
                        posterior_init_scale=posterior_init_scale,
-                       bn_posterior_sigma=bn_posterior_sigma)
+                       bn_posterior_sigma=bn_posterior_sigma, last_k_blocks=last_k_blocks)
     map_location = None if torch.cuda.is_available() else torch.device("cpu")
     net.load_state_dict(torch.load(path, map_location=map_location, weights_only=True))
     return net
@@ -190,6 +202,93 @@ def to_bnn_no_bn(net, inplace=False, pretrained_prior=False, prior_sigma=0.1):
     if pretrained_prior:
         net = set_pretrained_prior(net)
     return net
+
+
+def _residual_blocks(net):
+    """Every residual block in the backbone, in DEPTH ORDER (input side first).
+
+    Returns [(parent_sequential, child_name, dotted_path), ...]. ResNet-50 gives 16
+    blocks: layer1 x3, layer2 x4, layer3 x6, layer4 x3.
+    """
+    blocks = []
+    for lname in ("layer1", "layer2", "layer3", "layer4"):
+        layer = getattr(net, lname, None)
+        if layer is None:
+            continue
+        for cname, _child in layer.named_children():
+            blocks.append((layer, cname, f"{lname}.{cname}"))
+    return blocks
+
+
+def to_bnn_last_k_blocks(net, k, inplace=False, pretrained_prior=False, prior_sigma=0.1,
+                         include_head=True, bayes_bn=False, bn_prior_sigma=1.0,
+                         bn_prior_mu=1.0):
+    """Make the LAST k residual blocks Bayesian (plus the classifier head by default),
+    leaving everything earlier deterministic. Coverage is ordered by DEPTH, not by
+    layer type.
+
+    Why this exists: modes 0-4 vary coverage by layer TYPE, and by parameter count
+    that ladder is really two rungs -- mode 1 is ~4k probabilistic parameters while
+    modes 2/3/4 are all ~23M and differ by under 1%. A 4000x gap, then three rungs
+    stacked on top of each other, so the ladder cannot answer "how much Bayesian
+    coverage is needed". Depth-ordered variants interpolate: k=0 (head only) IS
+    mode 1, and k grows the probabilistic fraction smoothly toward mode 3.
+    Reviewer 2 asked for exactly this (final block, final two blocks, head +
+    penultimate).
+
+    include_head keeps the ladder NESTED -- each k is a strict superset of k-1, and
+    k=0 reproduces to_bnn_partial. Set it False only to separate block coverage from
+    head coverage.
+
+    bayes_bn=False leaves BatchNorm's affine parameters deterministic (mode-3
+    semantics) so that DEPTH is the only thing varying across the ladder. This does
+    NOT make BatchNorm safe: any k >= 1 puts a stochastic conv upstream of BN, so
+    the running statistics are invalid and inference must use the per-sample path.
+    _has_bayes_backbone detects that, and mc_predict / validate handle it.
+    """
+    net = net if inplace else copy.deepcopy(net)
+    blocks = _residual_blocks(net)
+    if isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= len(blocks):
+        raise ValueError(f"k must be an int in [0, {len(blocks)}] for this backbone, got {k!r}")
+
+    conv_args = {"prior_mu": 0, "prior_sigma": prior_sigma, "in_channels": ".in_channels",
+                 "out_channels": ".out_channels", "kernel_size": ".kernel_size",
+                 "stride": ".stride", "padding": ".padding", "bias": ".bias"}
+    bn_args = {"prior_mu": bn_prior_mu, "prior_sigma": bn_prior_sigma,
+               "num_features": ".num_features", "eps": ".eps", "momentum": ".momentum",
+               "affine": ".affine", "track_running_stats": ".track_running_stats"}
+    lin_args = {"prior_mu": 0, "prior_sigma": prior_sigma, "in_features": ".in_features",
+                "out_features": ".out_features", "bias": ".bias"}
+    attrs = {"weight_mu": ".weight"}
+
+    selected = blocks[len(blocks) - k:] if k else []
+    for parent, cname, _path in selected:
+        block = getattr(parent, cname)
+        block = transform_model(block, nn.Conv2d, bnn.BayesConv2d,
+                                args=conv_args, attrs=attrs, inplace=True, _warn=False)
+        if bayes_bn:
+            block = transform_model(block, nn.BatchNorm2d, bnn.BayesBatchNorm2d,
+                                    args=bn_args, attrs=attrs, inplace=True, _warn=False)
+        setattr(parent, cname, block)
+
+    if include_head:
+        net.fc = transform_model(net.fc, nn.Linear, bnn.BayesLinear,
+                                 args=lin_args, attrs=attrs, inplace=True, _warn=False)
+    if pretrained_prior:
+        net = set_pretrained_prior(net)
+    return net
+
+
+def bayes_param_count(net):
+    """Number of PROBABILISTIC parameters (those carrying a weight_log_sigma), so the
+    depth ladder can be reported by coverage fraction rather than by mode label."""
+    n = 0
+    for m in net.modules():
+        if hasattr(m, "weight_log_sigma"):
+            n += m.weight_mu.numel()
+            if getattr(m, "bias_log_sigma", None) is not None:
+                n += m.bias_mu.numel()
+    return n
 
 
 def set_pretrained_prior(net):
