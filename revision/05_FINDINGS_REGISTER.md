@@ -126,7 +126,7 @@ listed because each one is an easy trap to fall back into.
 | R1-8 prior justification | C1, M1, M2 — **concede; the manuscript's justification is factually false** |
 | R1-9 augmentations | Already fixed (RandomPerspective removed); justification table drafted |
 | R1-11 typos / funding | M4–M7 |
-| R1-12 code sharing | Repo public; C19 doc drift to fix first |
+| R1-12 code sharing | **Repo is PRIVATE** (unauthenticated fetch returns 404; the notebooks need a `GH_TOKEN` to pull `model_fcns.py`). The commitment is not yet met, and several revision docs argue from "the code is public". Make it public before resubmission, but **revoke the Kaggle API key committed in `code_select_resnet.ipynb` first** -- it is in git history, so going public exposes it permanently. C19 doc drift already fixed |
 | R2-1 32-image val set | Val set rebuilt (100, balanced); **but C6 means it was scored on a broken metric anyway**; C11/C13 |
 | R2-2 UQ insufficient | Full-test-set machinery stands; St3, St4, C14 to fix |
 | R2-3 full BNN disadvantaged | ⭐ **C6, C7 — answered mechanistically. This is the paper.** M9 (ladder) + O5 (depth-ordered) still owed |

@@ -75,8 +75,8 @@ Every notebook has its outputs stripped, and the last commit that changed code i
 
 | # | experiment | state |
 |---|---|---|
-| **Step 0** | mode-3 sanity run on real data | **not run. This is the gate.** |
-| **E1** | calibration budget, `calib_batches` x `T` | not run |
+| **Step 0** | mode-3 sanity run on real data | **PASSED 2026-09-21** (see below) |
+| **E1** | calibration budget, `calib_batches` x `T` | **RUN 2026-09-21** (see below) |
 | **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | not run |
 | **E3** | final grid, 5 modes x 2 CLAHE | not run |
 | **E4** | ⭐ central figure: stored vs per-sample BN per mode | not run |
@@ -92,6 +92,72 @@ executed.
 **Gate:** Step 0 is one mode-3 model on real data. Val accuracy at ~0.50 with `pred_pos` pinned at 0.00
 or 1.00 means the inference fix is not reaching that path: stop, do not run BO. Well above 0.50 means
 corrected inference works end to end and E1 can start.
+
+---
+
+## Step 0 and E1 — measured 2026-09-21 (A100)
+
+### Step 0: the gate passed, and the mechanism reproduces on real X-rays
+
+Mode 3, 8 epochs, ~141 s/epoch. `val_acc` climbed 0.833 -> 0.901, no divergence. Then, same weights:
+
+| inference path | accuracy | frac_pred_positive |
+|---|---|---|
+| corrected (per-sample BN) | **0.9426** | 0.686 |
+| stored BN statistics | 0.7170 | **1.000** |
+
+**Read the 0.717 carefully.** `frac_pred_positive = 1.000` means the broken path labels EVERY image
+pneumonia. The collapse is total, exactly as S6 describes. The accuracy is 0.717 only because that is
+the prevalence of the positive class in this split (375 of 523 images = 71.70%).
+
+This reconciles with July's 0.500: same total collapse, measured on a balanced 50/50 set where
+all-positive scores 0.500. **It is not a milder collapse.** Consequences for E4:
+
+- Accuracy alone understates the artifact by an amount that depends on the split: it reads 0.226 here,
+  ~0.44 on a balanced set, ~0.32 on the official 624-image test set (62.5% positive). Report balanced
+  accuracy or F1 alongside, and carry `frac_pred_positive` as the diagnostic -- "1.000" is unambiguous
+  where an accuracy delta is not.
+- **AUROC may hide the collapse entirely**, since it is threshold-free and never looks at argmax. Say so
+  before a reviewer asks "why not just report AUROC".
+
+### E1: there is no knee, and that is the result
+
+12 configurations, `calib_batches` in {1,2,4,8} x `T` in {4,8,16}. Accuracy spans 0.9197 to 0.9407.
+
+**The entire grid spans 10 images out of 523.** The three T curves disagree about the direction, and
+the steepest trend belongs to T=4, the noisiest cell, sloping the wrong way. Accuracy has already
+saturated at 32 calibration images. NLL agrees: 0.178-0.214, no pattern.
+
+Cost is driven by T, not calibration: T=4 -> T=16 triples runtime, while 32 -> 256 calibration images
+adds ~8%. (The 204 s at T=4/cb=1 is first-call warm-up; the same cell runs in 87 s later.)
+
+**Decision: `CALIB_BATCHES = 2`** (64 images). The data supports 1 through 8 equally; 2 matches
+`validate()`'s default so BO and evaluation stay consistent.
+
+**Claimable:** BN recalibration needs only ~32-64 images per weight sample, and the correction is
+insensitive to both the calibration budget (32-256 images) and MC samples (4-16). A fix that needs no
+tuning is far more adoptable than one that needs a schedule. The figure needs repeats for error bars
+before it goes in the paper, or a reviewer will ask why the T=4 line slopes down.
+
+**O1 answered:** more calibration data does not close a residual gap. There is no visible gap -- this
+run reaches 0.93-0.94, not 0.80.
+
+**St3 is biting, now.** ECE ranges 0.0408 to 0.0658 and worsens monotonically with calibration data for
+both T=4 and T=8, and rises with T at nearly every budget. That is backwards from theory: averaging more
+MC samples should soften overconfidence, not worsen it. But 15 equal-width bins on 523 samples at ~93%
+accuracy puts almost all mass in one or two bins, so the estimator is not trustworthy enough to act on.
+**Implement equal-mass binning, then re-read this table.** Do not choose a budget on ECE now.
+
+**Also note:** T=4/cb=1 is the best cell on accuracy, NLL and ECE simultaneously, and it is the noisiest
+configuration in the grid. That is a lucky draw. Do not quote it.
+
+### Measured cost, for planning
+
+141 s/epoch for a Bayesian backbone on an A100. E2 as configured (`ITERATIONS=30`, `FOLDS=3`, 20 epochs
+per fold, hardcoded in `select_hyper`) is **30 x 3 x 20 x 141 s = ~70 hours for mode 4 alone**. Mode 0 is
+cheaper (no weight sampling, `val_iter=1`) but still substantial. BO checkpoints through skopt's
+`CheckpointSaver`, so disconnects resume. **Decide the budget before launching.** E1 cannot reduce this:
+validation is a small slice of each epoch, and the cost is the training forward passes.
 
 ---
 
