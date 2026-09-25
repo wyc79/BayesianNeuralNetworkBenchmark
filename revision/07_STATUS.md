@@ -77,7 +77,7 @@ Every notebook has its outputs stripped, and the last commit that changed code i
 |---|---|---|
 | **Step 0** | mode-3 sanity run on real data | **PASSED 2026-09-21** (see below) |
 | **E1** | calibration budget, `calib_batches` x `T` | **RUN 2026-09-21** (see below) |
-| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **in progress**: v1 abandoned 2026-09-22, restarted as v2 (see below) |
+| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **endpoints done 2026-09-24**; they disagree, so modes 1-3 are being searched too (see below) |
 | **E3** | final grid, 5 modes x 2 CLAHE | not run |
 | **E4** | ⭐ central figure: stored vs per-sample BN per mode | not run |
 | **E5** | multi-seed, 3 seeds x modes 0/1/4 | not run |
@@ -212,6 +212,38 @@ seen in the v1 logs, so decoding, not the GPU, was what set epoch time.
   when it is rewritten, or the final grid would not match the search that tuned it.
 - For the Methods section: images are CLAHE-processed at native resolution, then downsampled to a
   256-pixel short side before augmentation.
+
+---
+
+## E2 results: endpoints searched, design decided (2026-09-24)
+
+v2 search, 20 settings x 3 folds per mode. Scores are F1 on held-out scoring folds from the training
+data, not the test set, and each "best" is the best of 20, so it is optimistic.
+
+| | best F1 | best setting | settings >= 0.98 | settings < 0.90 |
+|---|---|---|---|---|
+| mode 0 | **0.9901** | SGD, batch 8, lr 0.1 | 10 of 20 | 3 |
+| mode 4 | **0.9764** | Adagrad, batch 16, lr 8.9e-3, kl 0.093 | 0 of 20 | 6 |
+
+- **Mode 4 needs a higher learning rate.** Below lr 1e-4, mode 0 still scores 0.95-0.98; mode 4
+  scores 0.43-0.91. Reportable: Bayesian backbones need different optimisation.
+- **`kl_portion` barely moves accuracy (hint for O4).** Mode 4's five best settings span kl
+  0.0002-0.3 and all score 0.965-0.976. Not proof: lr and optimizer vary at the same time.
+- **Fold-to-fold noise:** SD ~0.003 (mode 0), ~0.005 (mode 4).
+
+**Decision: per-mode.** The Step 3 rule says the endpoints disagree (different optimizer; lr >10x
+apart). The direct check agrees: mode 0 at mode 4's best setting scores 0.9845 vs 0.9901 at its own
+best, on the same folds (lower on 2 of 3), about 40% of the gap between the two modes. Matching would
+handicap the baseline, which our own replies to R1-7 and R2-4 promise we no longer do. No reviewer
+asked for matched settings; R2-3 asks only that mode 4 not be handicapped, which per-mode also meets.
+
+- Modes 1, 2, 3 get the same search (Step 4b, same worker, seed, folds, budget, lr bounds).
+- Step 5 (`kl_portion` sweep) is dropped: each search already tunes `kl_portion`.
+- **Manuscript:** strike "the degree of Bayesian parameterization was varied while all other model
+  components were held constant" (M10). Say each mode was tuned independently under an identical
+  protocol and budget, and report the selected settings.
+- Minor: one mode-4 fold (SGD, batch 64, lr 0.1) logged a NaN score_loss with normal accuracy. It does
+  not affect the search (scored on F1); watch for it in final evaluation.
 
 ---
 
