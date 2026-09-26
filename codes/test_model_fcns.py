@@ -754,6 +754,212 @@ def t_matched_params_roundtrip():
         assert gp.x[1] == 5, f"batch 32 must be stored as exponent 5, got {gp.x[1]}"
 
 
+# --------------------------------------------------------------------------------------
+# 2026-09-26: code_final readiness -- eval precision, seed, final worker, owed metrics
+# --------------------------------------------------------------------------------------
+def t_eval_autocast_never_float16():
+    """REGRESSION (NaN score_loss in the v2 search: mode 2 #10, mode 3 #5). Evaluation
+    forward passes must never run in float16, whose 65504 ceiling lets a sampled weight draw
+    overflow a logit to inf -> NaN. bfloat16 where the GPU has it, else float32."""
+    from unittest import mock
+    with mock.patch("torch.cuda.is_available", return_value=True), \
+         mock.patch("torch.cuda.is_bf16_supported", return_value=True):
+        c = fcns._eval_autocast("cuda:0")
+        assert c._enabled and c.fast_dtype == torch.bfloat16, (c._enabled, c.fast_dtype)
+    with mock.patch("torch.cuda.is_available", return_value=True), \
+         mock.patch("torch.cuda.is_bf16_supported", return_value=False):
+        c = fcns._eval_autocast("cuda")
+        assert not c._enabled, "no bf16 -> must fall back to float32, not float16"
+    assert not fcns._eval_autocast("cpu")._enabled
+
+    class Huge(torch.nn.Module):          # logits far past float16's range
+        def forward(self, x):
+            z = torch.stack([x.mean((1, 2, 3)) * 0 + 1e5, x.mean((1, 2, 3)) * 0], 1)
+            return torch.log_softmax(z, 1)
+    loader = DataLoader(SyntheticChest(8), batch_size=4, shuffle=False)
+    loss, acc, f1 = fcns.validate(Huge(), loader, DEVICE)
+    assert np.isfinite(loss), loss
+
+
+def t_ece_equal_mass():
+    """St3: equal-mass ECE. With confidence piled near 1 (as at ~95% accuracy), equal-width
+    bins put nearly everything in one bin; equal-mass bins each hold ~N/15 samples."""
+    rng = np.random.default_rng(0)
+    n = 600
+    conf = np.clip(0.9 + 0.1 * rng.random(n), 0.5, 1.0)
+    labels = (rng.random(n) < conf).astype(int)          # calibrated: P(correct) = conf
+    p = np.stack([1 - conf, conf], 1)
+    assert fcns.m_ece_mass(labels, p) < 0.05
+    # overconfident by 0.2 on every sample -> ECE ~0.2 under both schemes
+    labels_bad = (rng.random(n) < conf - 0.2).astype(int)
+    assert abs(fcns.m_ece_mass(labels_bad, p) - 0.2) < 0.05
+    # hand computation on a tiny case: 4 samples, 2 bins of 2
+    p4 = np.array([[0.4, 0.6], [0.3, 0.7], [0.2, 0.8], [0.1, 0.9]]); l4 = np.array([1, 0, 1, 1])
+    want = 0.5 * abs(0.5 - 0.65) + 0.5 * abs(1.0 - 0.85)
+    assert abs(fcns.m_ece_mass(l4, p4, n_bins=2) - want) < 1e-12
+    res = fcns.summarize_predictions(p[None], labels, n_boot=20)
+    for k in ("ece_mass", "balanced_accuracy", "frac_pred_positive"):
+        assert k in res["metrics"], k
+    assert "ece_mass" in res["ci"]
+
+
+def t_balanced_accuracy_exposes_collapse():
+    """E4 diagnostic: an all-positive predictor scores 0.5 balanced accuracy and 1.0
+    frac_pred_positive at ANY prevalence, where plain accuracy reads the prevalence."""
+    for prev in (0.5, 0.625, 0.717):
+        n = 1000; labels = (np.arange(n) < prev * n).astype(int)
+        p = np.tile([0.1, 0.9], (n, 1))
+        assert abs(fcns.m_accuracy(labels, p) - prev) < 1e-3
+        assert fcns.m_balanced_accuracy(labels, p) == 0.5
+        assert fcns.m_frac_pred_positive(labels, p) == 1.0
+
+
+def t_temperature_scaling():
+    """St5: fit_temperature recovers a known temperature; T=1 is the identity."""
+    rng = np.random.default_rng(0)
+    z = rng.normal(0, 3, size=(4000, 2))
+    true = np.exp(z / 2.5); true /= true.sum(1, keepdims=True)
+    labels = (rng.random(4000) < true[:, 1]).astype(int)
+    p = np.exp(z); p /= p.sum(1, keepdims=True)             # overconfident by T=2.5
+    T = fcns.fit_temperature(labels, p)
+    assert abs(T - 2.5) < 0.25, T
+    assert np.allclose(fcns.apply_temperature(p, 1.0), p, atol=1e-9)
+    assert fcns.m_nll(labels, fcns.apply_temperature(p, T)) < fcns.m_nll(labels, p)
+    # argmax, hence accuracy, is unchanged by temperature
+    assert (fcns.apply_temperature(p, T).argmax(1) == p.argmax(1)).all()
+
+
+def t_select_threshold():
+    """C16: the sensitivity-constrained threshold meets the constraint on the data it was
+    chosen on, and is the most specific such threshold."""
+    rng = np.random.default_rng(1)
+    labels = np.r_[np.zeros(200, int), np.ones(200, int)]
+    s = np.clip(np.r_[rng.normal(0.3, 0.15, 200), rng.normal(0.7, 0.15, 200)], 0, 1)
+    p = np.stack([1 - s, s], 1)
+    th = fcns.select_threshold(labels, p, target_sensitivity=0.95)
+    t = th["sens_0.95"]
+    assert fcns.m_sensitivity(labels, p, t) >= 0.95
+    higher = np.unique(s[s > t])
+    if len(higher):
+        assert fcns.m_sensitivity(labels, p, higher.min()) < 0.95, "not the most specific"
+    assert 0.3 < th["youden"] < 0.7
+
+
+def t_deferral_curve():
+    """C14: deferring the truly uncertain cases raises accuracy on the rest; fraction 0 is
+    the full set; mode 0 (T=1) has zero mutual information, so it must be compared on
+    1 - max prob or entropy, which uncertainty_scores provides for every model."""
+    rng = np.random.default_rng(2)
+    n = 400; labels = rng.integers(0, 2, n)
+    conf = rng.uniform(0.5, 1.0, n)
+    correct = rng.random(n) < conf
+    pred = np.where(correct, labels, 1 - labels)
+    p = np.where(pred[:, None] == 1, np.stack([1 - conf, conf], 1), np.stack([conf, 1 - conf], 1))
+    sc = fcns.uncertainty_scores(p[None])
+    assert np.allclose(sc["mutual_information"], 0.0, atol=1e-9), "BALD must be 0 for T=1"
+    cur = fcns.deferral_curve(labels, p, sc["one_minus_max_prob"])
+    assert cur["n_kept"][0] == n and abs(cur["accuracy"][0] - fcns.m_accuracy(labels, p)) < 1e-12
+    assert cur["accuracy"][-1] > cur["accuracy"][0] + 0.05
+    rand = fcns.deferral_curve(labels, p, rng.random(n))
+    assert cur["aurc"] < rand["aurc"]
+
+
+def t_paired_bootstrap_contrast():
+    """R1-2: weights (1,-1) reproduce paired_bootstrap_diff exactly; an interaction of
+    identical arms is exactly zero."""
+    rng = np.random.default_rng(3)
+    labels = rng.integers(0, 2, 200)
+    pa = rng.dirichlet([1, 1], 200); pb = rng.dirichlet([1, 1], 200)
+    d1 = fcns.paired_bootstrap_diff(fcns.m_f1, labels, pa, pb, n_boot=200, seed=5)
+    d2 = fcns.paired_bootstrap_contrast(fcns.m_f1, labels, [pa, pb], [1, -1], n_boot=200, seed=5)
+    assert np.allclose(d1, d2), (d1, d2)
+    pt, lo, hi, pv = fcns.paired_bootstrap_contrast(
+        fcns.m_f1, labels, [pa, pb, pa, pb], [1, -1, -1, 1], n_boot=100)
+    assert abs(pt) < 1e-12 and abs(lo) < 1e-12 and abs(hi) < 1e-12
+
+
+def t_final_job_ids_and_val_split():
+    """E3 is seed 0 of E5: '3_CLAHE' and '3_CLAHE_s0' are the same job; seeds get their own
+    tag. The validation split is fixed (seed 79) whatever the global RNG state."""
+    assert fcns.parse_final_job("3_CLAHE") == (3, True, 0, "3_CLAHE")
+    assert fcns.parse_final_job("3_CLAHE_s0") == (3, True, 0, "3_CLAHE")
+    assert fcns.parse_final_job("0_original_s2") == (0, False, 2, "0_original_s2")
+    for bad in ("3", "3_clahe", "3_CLAHE_2", "x_CLAHE"):
+        try:
+            fcns.parse_final_job(bad); raise AssertionError(f"accepted {bad!r}")
+        except ValueError:
+            pass
+    targets = [0] * 30 + [1] * 70
+    torch.manual_seed(1); np.random.seed(1)
+    tr1, va1 = fcns.balanced_val_split(targets, 10)
+    torch.manual_seed(2); np.random.seed(2)
+    tr2, va2 = fcns.balanced_val_split(targets, 10)
+    assert va1 == va2 and tr1 == tr2
+    assert not set(tr1) & set(va1) and len(tr1) + len(va1) == 100
+    assert sorted(np.bincount(np.asarray(targets)[va1])) == [10, 10]
+
+
+def _final_worker_run(root, src, params, job, **kw):
+    from unittest import mock
+    real_build = fcns.build_net
+    def build_offline(*a, **k):             # no internet in tests: skip ImageNet weights
+        k["weights"] = None
+        return real_build(*a, **k)
+    with mock.patch.object(fcns, "build_net", build_offline):
+        fcns._train_final_worker(
+            job, 0, None, param_dirs={True: params, False: params},
+            saved_dir=os.path.join(root, "saved"), data_root=src,
+            clahe_cache_root=os.path.join(root, "cache"), val_per_class=2,
+            epochs=1, patience=None, size=64, device="cpu", cache_short_side=256, **kw)
+
+
+def t_train_final_worker_seed_and_cache():
+    """The final-training worker: reads v2-style params (mode 0's 3-D gp too), trains from
+    the SHRUNK cache the search used, and is reproducible from its seed -- two runs of the
+    same job give identical weights, a different seed gives different weights."""
+    import json
+    with tempfile.TemporaryDirectory() as d:
+        src = os.path.join(d, "data")
+        _fake_xray_tree(os.path.join(src, "train"), sizes=((300, 280),) * 6)
+        params = os.path.join(d, "params")
+        fcns.save_matched_params(params, mode=0, optimizer=Adam, batch=8, lr=1e-3)
+        fcns.save_matched_params(params, mode=3, optimizer=Adam, batch=8, lr=1e-3, kl_portion=0.01)
+        runs = {}
+        for name, job in (("a", "3_CLAHE"), ("b", "3_CLAHE"), ("c", "3_CLAHE_s1"), ("m0", "0_original")):
+            root = os.path.join(d, name)
+            _final_worker_run(root, src, params, job)
+            tag = fcns.parse_final_job(job)[3]
+            res = json.load(open(os.path.join(root, "saved", f"trainres_{tag}.json")))
+            assert res["seed"] == fcns.parse_final_job(job)[2]
+            runs[name] = torch.load(os.path.join(root, "saved", f"best_{tag}"), weights_only=False)
+            assert os.path.isdir(os.path.join(root, "cache", "clahe_clip3_tile8x8_s256" if "CLAHE" in job
+                                              else "gray_clip3_tile8x8_s256", "train")), "not the shrunk cache"
+        sd = lambda r: r.state_dict() if hasattr(r, "state_dict") else r
+        a, b, c = sd(runs["a"]), sd(runs["b"]), sd(runs["c"])
+        assert all(torch.equal(a[k], b[k]) for k in a), "same seed, different weights"
+        assert any(not torch.equal(a[k], c[k]) for k in a if a[k].is_floating_point()), \
+            "different seeds gave identical weights"
+
+
+def t_inference_cost():
+    """St6: cost of one full prediction -- T passes plus, for a Bayesian backbone, the
+    per-draw BN recalibration."""
+    ds = SyntheticChest(8)
+    x = torch.stack([ds[i][0] for i in range(4)])
+    calib = DataLoader(ds, batch_size=4, shuffle=False)
+    net0, _ = fcns.build_net(bayesian=0, weights=None, num_classes=NUM_CLASSES)
+    c0 = fcns.inference_cost(net0, x, DEVICE, mc_samples=50, repeats=1)
+    assert c0["forward_passes"] == 1 and c0["calib_images_per_draw"] == 0
+    assert c0["gflops_per_forward_per_image"] > 0 and c0["ms_per_image"] > 0
+    net3, _ = fcns.build_net(bayesian=3, weights=None, num_classes=NUM_CLASSES)
+    c3 = fcns.inference_cost(net3, x, DEVICE, mc_samples=3, calib_loader=calib,
+                             calib_batches=2, repeats=1)
+    assert c3["forward_passes"] == 3 and c3["calib_images_per_draw"] == 8
+    net1, _ = fcns.build_net(bayesian=1, weights=None, num_classes=NUM_CLASSES)
+    c1 = fcns.inference_cost(net1, x, DEVICE, mc_samples=3, calib_loader=calib, repeats=1)
+    assert c1["calib_images_per_draw"] == 0, "mode 1 has a deterministic backbone: no calibration"
+
+
 if __name__ == "__main__":
     print(f"torch {torch.__version__} | device {DEVICE}\n")
     check("build_net + forward (bayes 0/1/2/3/4)", t_build_and_forward)
@@ -784,6 +990,16 @@ if __name__ == "__main__":
     check("shrunk CLAHE cache: CLAHE first, short side 256, lossless read-back", t_shrunk_clahe_cache)
     check("shrunk cache matches full resolution within ~1 gray level", t_shrunk_cache_matches_full_resolution)
     check("local cache: archive once, restore without rebuild, refresh when stale", t_local_cache_archive_roundtrip)
+    check("eval forward passes never float16 (NaN score_loss)", t_eval_autocast_never_float16)
+    check("equal-mass ECE (St3)", t_ece_equal_mass)
+    check("balanced accuracy / frac_pred_positive expose collapse (E4)", t_balanced_accuracy_exposes_collapse)
+    check("temperature scaling recovers T (St5)", t_temperature_scaling)
+    check("operating point under a sensitivity constraint (C16)", t_select_threshold)
+    check("deferral curve, BALD = 0 for mode 0 (C14)", t_deferral_curve)
+    check("paired bootstrap contrast / CLAHE x mode interaction (R1-2)", t_paired_bootstrap_contrast)
+    check("final job ids + fixed validation split", t_final_job_ids_and_val_split)
+    check("final worker: seed-reproducible, shrunk cache, v2 params", t_train_final_worker_seed_and_cache)
+    check("inference cost incl. per-draw BN calibration (St6)", t_inference_cost)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)

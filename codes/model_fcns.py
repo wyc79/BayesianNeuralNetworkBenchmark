@@ -545,8 +545,6 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
     # reduction="sum" makes val_loss invariant to batch size (sum of per-sample
     # NLL), matching the old batch_size=1 magnitude.
     nll = nn.NLLLoss(reduction="sum")
-    amp_device = "cuda" if "cuda" in str(device) else "cpu"
-    use_amp = amp_device == "cuda"
     needs_bn_fix = _has_bayes_backbone(model) and calib_loader is not None
 
     def single_val():
@@ -559,9 +557,10 @@ def validate(model, val_loader, device, val_iter=1, progress=False, return_all=F
                 # send the input to the device
                 (x, y) = data
                 (x, y) = (x.to(device), y.to(device))
-                with torch.autocast(device_type=amp_device, enabled=use_amp):
+                with _eval_autocast(device):
                     pred = model(x)
-                    loss = nll(pred, y)
+                pred = pred.float()
+                loss = nll(pred, y)
                 val_correct += (pred.argmax(1) == y).type(torch.float).sum().item()
                 val_loss += loss.item()
                 targets.append(y.cpu())
@@ -964,11 +963,27 @@ def _safe(fn):
 
 
 @torch.no_grad()
-def _forward_all(model, loader, device, amp_device, use_amp):
-    """One deterministic sweep of `loader` at the current weights/BN state."""
+def _eval_autocast(device):
+    """Mixed precision for EVALUATION forward passes: bfloat16 where the GPU supports it,
+    otherwise full float32. Never float16.
+
+    float16 tops out at 65504. A sampled Bayesian weight draw can push a few logits past
+    that; they become inf, log_softmax turns inf - inf into NaN, and one NaN row makes the
+    summed validation loss NaN (seen in the v2 search: mode 2 #10, mode 3 #5). Accuracy
+    still looked normal, which is how it went unnoticed. bfloat16 has float32's range, so
+    it cannot overflow there. Training keeps float16 + GradScaler, exactly as it was tuned.
+    """
+    if "cuda" in str(device) and torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return torch.autocast(device_type="cpu", enabled=False)
+
+
+def _forward_all(model, loader, device, amp_device=None, use_amp=None):
+    """One deterministic sweep of `loader` at the current weights/BN state.
+    (amp_device / use_amp are accepted for old callers and ignored: see _eval_autocast.)"""
     probs, labels = [], []
     for x, y in loader:
-        with torch.autocast(device_type=amp_device, enabled=use_amp):
+        with _eval_autocast(device):
             logp = model(x.to(device))               # log-softmax
         probs.append(logp.float().exp().cpu())
         labels.append(y)
@@ -1072,6 +1087,108 @@ def m_ppv(labels, p, thr=0.5):
 def m_npv(labels, p, thr=0.5):
     tp, tn, fp, fn = _counts(labels, p, thr); return _safe(lambda: tn / (tn + fn))
 
+def m_ece_mass(labels, p, n_bins=15):
+    """ECE with EQUAL-MASS bins (St3): each bin holds ~N/n_bins samples, sorted by confidence.
+
+    Equal-width bins put almost every sample into the top one or two bins when accuracy is
+    ~95% (confidence piles up near 1), so m_ece is then a one-bin estimate that moves with
+    noise. With equal mass every bin carries the same weight and the same sample size."""
+    conf = p.max(1); correct = (p.argmax(1) == labels).astype(float)
+    order = np.argsort(conf, kind="stable")
+    n = len(labels); e = 0.0
+    for idx in np.array_split(order, min(n_bins, n)):
+        if len(idx):
+            e += len(idx) / n * abs(correct[idx].mean() - conf[idx].mean())
+    return float(e)
+
+def m_balanced_accuracy(labels, p):
+    """Mean per-class recall. Unlike accuracy it does not depend on prevalence, so a model
+    that labels every image positive scores 0.5 on ANY split (plain accuracy gives it the
+    positive prevalence: 0.717 on the Step-0 split, 0.625 on the official test set)."""
+    pred = p.argmax(1)
+    recalls = [(pred[labels == c] == c).mean() for c in np.unique(labels)]
+    return float(np.mean(recalls))
+
+def m_frac_pred_positive(labels, p):
+    """Share of images predicted positive. 1.000 is the stored-BN collapse, unambiguously."""
+    return float((p.argmax(1) == 1).mean())
+
+
+# --- post-hoc calibration, operating point, deferral (St5, C16, C14) ---
+def apply_temperature(p, T):
+    """Temperature-scale a predictive distribution: softmax(log p / T). T > 1 softens."""
+    logp = np.log(np.clip(p, 1e-12, 1.0)) / float(T)
+    logp -= logp.max(1, keepdims=True)
+    q = np.exp(logp)
+    return q / q.sum(1, keepdims=True)
+
+def fit_temperature(labels, p, bounds=(0.05, 20.0)):
+    """The temperature minimising NLL of apply_temperature(p, T) on held-out data (St5).
+
+    Applied to the PREDICTIVE distribution (the MC mean for Bayesian modes, the softmax for
+    mode 0), so every mode gets the same one-parameter recalibration. Fit on validation data,
+    never on the test set. The baseline this exists for: if a temperature-scaled mode 0
+    matches a Bayesian mode's calibration, calibration is not an argument for the Bayesian
+    mode."""
+    from scipy.optimize import minimize_scalar
+    labels = np.asarray(labels)
+    res = minimize_scalar(lambda lt: m_nll(labels, apply_temperature(p, np.exp(lt))),
+                          bounds=(np.log(bounds[0]), np.log(bounds[1])), method="bounded")
+    return float(np.exp(res.x))
+
+def select_threshold(labels, p, target_sensitivity=0.95):
+    """Operating points chosen on VALIDATION data (C16). Returns a dict of thresholds on
+    P(positive):
+
+      youden         : maximises sensitivity + specificity - 1
+      sens_<target>  : the highest threshold whose sensitivity is >= target, i.e. the most
+                       specific operating point that still misses at most (1 - target) of
+                       the positives -- the asymmetric clinical loss, where a missed
+                       pneumonia costs more than a false alarm
+
+    Both use only sensitivity and specificity, which do not depend on prevalence, so a
+    threshold chosen on the balanced validation set transfers to the test set's 62.5%."""
+    labels = np.asarray(labels); s = p[:, 1]
+    cands = np.unique(np.concatenate([s, [0.0, 1.0]]))
+    pos, neg = labels == 1, labels == 0
+    sens = np.array([(s[pos] >= t).mean() for t in cands])
+    spec = np.array([(s[neg] < t).mean() for t in cands])
+    youden = cands[int(np.argmax(sens + spec - 1))]
+    ok = np.where(sens >= target_sensitivity)[0]
+    t_sens = cands[ok.max()] if len(ok) else 0.0
+    return {"youden": float(youden), f"sens_{target_sensitivity:g}": float(t_sens)}
+
+def deferral_curve(labels, p, score, fractions=None):
+    """Accuracy and F1 on the cases KEPT after deferring the most uncertain `fraction` (C14).
+
+    score: per-sample uncertainty, higher = defer first. For a fair comparison with mode 0
+    use a score every model has -- 1 - max probability, or predictive entropy. Mutual
+    information (BALD) is 0 for a deterministic model by construction, so a BALD-only curve
+    compares mode 0 against a baseline that cannot defer. Returns fractions, accuracy, f1,
+    n_kept and `aurc`: the mean ERROR over the fractions (area under the risk-coverage
+    curve; lower is better)."""
+    labels = np.asarray(labels); score = np.asarray(score)
+    if fractions is None:
+        fractions = np.round(np.linspace(0.0, 0.5, 11), 3)
+    order = np.argsort(-score, kind="stable")          # most uncertain first
+    n = len(labels); acc, f1s, kept = [], [], []
+    for f in fractions:
+        keep = order[int(round(f * n)):]
+        acc.append(m_accuracy(labels[keep], p[keep]))
+        f1s.append(_safe(lambda: m_f1(labels[keep], p[keep])))
+        kept.append(int(len(keep)))
+    return {"fractions": [float(f) for f in fractions], "accuracy": acc, "f1": f1s,
+            "n_kept": kept, "aurc": float(np.mean(1.0 - np.asarray(acc)))}
+
+def uncertainty_scores(probs_mc):
+    """Per-sample deferral scores from [T, N, C] predictions: 1 - max prob, predictive
+    entropy, and mutual information (BALD; identically 0 when T == 1)."""
+    probs_mc = np.asarray(probs_mc); mp = probs_mc.mean(0); eps = 1e-12
+    ent = -(mp * np.log(mp + eps)).sum(1)
+    exp_ent = -(probs_mc * np.log(probs_mc + eps)).sum(2).mean(0)
+    return {"one_minus_max_prob": 1.0 - mp.max(1), "predictive_entropy": ent,
+            "mutual_information": ent - exp_ent}
+
 
 def bootstrap_ci(metric_fn, labels, probs, n_boot=2000, alpha=0.05, seed=0):
     """Percentile bootstrap CI for metric_fn(labels, probs) by resampling the
@@ -1105,6 +1222,26 @@ def paired_bootstrap_diff(metric_fn, labels, probs_a, probs_b,
     return float(point), float(lo), float(hi), float(min(p, 1.0))
 
 
+def paired_bootstrap_contrast(metric_fn, labels, probs_list, weights,
+                              n_boot=2000, alpha=0.05, seed=0):
+    """Paired bootstrap for a linear contrast sum_i w_i * metric(probs_i) on the SAME test
+    images (every array aligned to `labels`). paired_bootstrap_diff is weights (1, -1).
+
+    The CLAHE x mode interaction (R1-2) is weights (1, -1, -1, 1) over
+    (mode m CLAHE, mode m original, mode 0 CLAHE, mode 0 original): does CLAHE change mode
+    m by a different amount than it changes mode 0? Returns (point, lo, hi, p_two_sided)."""
+    rng = np.random.default_rng(seed)
+    labels = np.asarray(labels); n = len(labels)
+    w = np.asarray(weights, dtype=float)
+    def _c(idx):
+        return float(sum(wi * metric_fn(labels[idx], p[idx]) for wi, p in zip(w, probs_list)))
+    stats = np.array([_c(rng.integers(0, n, n)) for _ in range(n_boot)])
+    point = _c(np.arange(n))
+    lo, hi = np.nanpercentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    p = 2.0 * min(np.mean(stats <= 0), np.mean(stats >= 0))
+    return float(point), float(lo), float(hi), float(min(p, 1.0))
+
+
 def summarize_predictions(probs_mc, labels, num_classes=2,
                           n_bins=15, threshold=0.5, n_boot=0, seed=0):
     """Compute calibration + UQ + (binary) clinical metrics (and optional
@@ -1114,8 +1251,10 @@ def summarize_predictions(probs_mc, labels, num_classes=2,
 
     probs_mc: [T, N, C] per-pass probabilities (T may be 1); labels: [N].
     Returns a dict:
-      metrics      -- accuracy, f1, nll, brier, ece, and (binary) auroc, auprc,
-                      sensitivity, specificity, ppv, npv
+      metrics      -- accuracy, f1, nll, brier, ece (equal-width bins), ece_mass
+                      (equal-mass bins, St3 -- report this one), balanced_accuracy,
+                      frac_pred_positive, and (binary) auroc, auprc, sensitivity,
+                      specificity, ppv, npv
       ci           -- {metric: (point, lo, hi)} if n_boot > 0, else {}
       uncertainty  -- per-sample predictive_entropy (total), expected_entropy
                       (aleatoric), mutual_information (epistemic / BALD), and
@@ -1135,6 +1274,9 @@ def summarize_predictions(probs_mc, labels, num_classes=2,
         "nll":      m_nll(labels, mean_probs),
         "brier":    m_brier(labels, mean_probs),
         "ece":      m_ece(labels, mean_probs, n_bins),
+        "ece_mass": m_ece_mass(labels, mean_probs, n_bins),
+        "balanced_accuracy":  m_balanced_accuracy(labels, mean_probs),
+        "frac_pred_positive": m_frac_pred_positive(labels, mean_probs),
     }
     if binary:
         metrics.update({
@@ -1149,7 +1291,9 @@ def summarize_predictions(probs_mc, labels, num_classes=2,
     ci = {}
     if n_boot:
         fns = {"accuracy": m_accuracy, "f1": m_f1, "nll": m_nll, "brier": m_brier,
-               "ece": lambda l, p: m_ece(l, p, n_bins)}
+               "ece": lambda l, p: m_ece(l, p, n_bins),
+               "ece_mass": lambda l, p: m_ece_mass(l, p, n_bins),
+               "balanced_accuracy": m_balanced_accuracy}
         if binary:
             fns.update({
                 "auroc": m_auroc, "auprc": m_auprc,
@@ -1214,6 +1358,61 @@ def evaluate_uq(model, loader, device, mc_samples=50, num_classes=2,
     return summarize_predictions(probs_mc, labels, num_classes=num_classes,
                                  n_bins=n_bins, threshold=threshold,
                                  n_boot=n_boot, seed=seed)
+
+
+def inference_cost(model, x, device, mc_samples=1, calib_loader=None, calib_batches=2,
+                   repeats=3):
+    """What one prediction costs at deployment (St6): the full predictive distribution for
+    the batch `x`, i.e. T weight draws and, for a Bayesian backbone, the per-draw BN
+    recalibration that the corrected inference needs.
+
+    Returns seconds for the batch (median of `repeats`, after one warm-up), ms per image,
+    forward passes per prediction, calibration images per draw, peak GPU memory (MiB,
+    None on CPU), GFLOPs of ONE forward pass per image (torch's FlopCounterMode; the
+    Bayesian layers' weight sampling is elementwise and not counted), and parameter
+    counts. For a batch of one, calibration dominates: it is paid per draw, not per image,
+    which is why ms_per_image falls as the batch grows."""
+    from torch.utils.flop_counter import FlopCounterMode
+    from torch.utils.data import TensorDataset
+    x = x.to(device)
+    loader = DataLoader(TensorDataset(x.cpu(), torch.zeros(len(x), dtype=torch.long)),
+                        batch_size=len(x), shuffle=False)
+    T = mc_samples if _is_bayesian(model) else 1
+    calib = calib_loader if _has_bayes_backbone(model) else None
+    is_cuda = "cuda" in str(device) and torch.cuda.is_available()
+
+    def _run():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            mc_predict(model, loader, device, mc_samples=T, calib_loader=calib,
+                       calib_batches=calib_batches)
+        if is_cuda:
+            torch.cuda.synchronize()
+
+    _run()                                               # warm-up (cuDNN autotune, workers)
+    if is_cuda:
+        torch.cuda.reset_peak_memory_stats()
+    times = []
+    for _ in range(max(1, repeats)):
+        t0 = time.perf_counter(); _run(); times.append(time.perf_counter() - t0)
+    peak = torch.cuda.max_memory_allocated() / 2**20 if is_cuda else None
+
+    was_training = model.training
+    model.eval()
+    with torch.no_grad(), FlopCounterMode(display=False) as fc:
+        model(x[:1])
+    model.train(was_training)
+
+    calib_imgs = 0
+    if calib is not None:
+        calib_imgs = sum(len(b[0]) for _, b in zip(range(calib_batches), calib))
+    total = sum(p.numel() for p in model.parameters())
+    sec = float(np.median(times))
+    return {"batch_size": int(len(x)), "seconds_per_batch": sec,
+            "ms_per_image": 1000.0 * sec / len(x), "forward_passes": int(T),
+            "calib_images_per_draw": int(calib_imgs), "peak_mem_mib": peak,
+            "gflops_per_forward_per_image": fc.get_total_flops() / 1e9,
+            "n_params": int(total)}
 
 
 #### selecting the best hyper parameter
@@ -1711,11 +1910,54 @@ def _select_hyper_worker(mode, num_workers, log_path=None, *, data_cache_root, p
     print(f"[WORKER] mode={mode} done", flush=True)
 
 
+def set_seed(seed):
+    """Seed every RNG a training run draws from: weight init of the new head, the weighted
+    sampler's order, augmentation, and the Bayesian layers' weight noise. DataLoader workers
+    derive their seeds from torch's, so they follow. cuDNN autotuning stays on, so reruns
+    are close but not bit-identical on GPU; the seed fixes everything we choose."""
+    import random
+    random.seed(int(seed)); np.random.seed(int(seed)); torch.manual_seed(int(seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(seed))
+
+
+def balanced_val_split(targets, val_per_class, seed=79):
+    """(train_idx, val_idx): `val_per_class` images of each class held out for validation.
+
+    The seed is FIXED at 79 and independent of the training seed, so every model -- every
+    mode, CLAHE setting and training seed -- is selected and evaluated on the same images.
+    Final training and evaluation both call this, so the validation set used to fit the
+    temperature and pick the threshold is exactly the one training never saw."""
+    targets = np.asarray(targets)
+    rng = np.random.default_rng(seed)
+    val_idx = np.concatenate([
+        rng.choice(np.where(targets == c)[0], size=val_per_class, replace=False)
+        for c in np.unique(targets)])
+    is_val = np.zeros(len(targets), dtype=bool); is_val[val_idx] = True
+    return np.where(~is_val)[0].tolist(), np.where(is_val)[0].tolist()
+
+
+def parse_final_job(job):
+    """'<mode>_<CLAHE|original>[_s<seed>]' -> (mode, clahe, seed, tag). No suffix = seed 0.
+
+    tag names every file the job writes. Seed 0 keeps the plain '<mode>_<CLAHE|original>'
+    tag, so the E3 grid is seed 0 of the E5 multi-seed runs rather than a separate run."""
+    parts = job.split("_")
+    if len(parts) not in (2, 3) or parts[1] not in ("CLAHE", "original") or \
+            (len(parts) == 3 and not parts[2].startswith("s")):
+        raise ValueError(f"bad final-training job id {job!r}; want e.g. '3_CLAHE' or '3_CLAHE_s1'")
+    mode, cla = int(parts[0]), parts[1] == "CLAHE"
+    seed = int(parts[2][1:]) if len(parts) == 3 else 0
+    tag = f"{mode}_{parts[1]}" + (f"_s{seed}" if seed else "")
+    return mode, cla, seed, tag
+
+
 def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_dir,
                         data_root, clahe_cache_root, val_per_class=50, num_classes=2,
                         train_prior="empirical", bn_prior_sigma=1.0, epochs=100,
                         patience=10, min_delta=1e-3, size=224, device=None,
-                        force_retrain=False, ckpt_every=1):
+                        force_retrain=False, ckpt_every=1, cache_short_side=None,
+                        calib_batches=2):
     """Top-level worker for run_modes_parallel: train ONE (mode, CLAHE) model to
     completion, then write its result. This is the final-training analogue of
     _select_hyper_worker -- module-level so 'spawn' children can pickle it by
@@ -1723,9 +1965,13 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     than pickling it across the process boundary.
 
     job          : the job id run_modes_parallel hands to the worker as its first
-                   positional arg. Here it is the string "<mode>_<CLAHE|original>"
-                   (e.g. "3_CLAHE"), so the same scheduler can drive the 10
-                   (mode x CLAHE) final-training jobs instead of 5 bare modes.
+                   positional arg: "<mode>_<CLAHE|original>[_s<seed>]" (e.g. "3_CLAHE",
+                   "3_CLAHE_s1"); see parse_final_job. No suffix is seed 0.
+    clahe_cache_root / cache_short_side : pass the LOCAL cache root and 256, after the
+                   notebook has run ensure_local_cache for this CLAHE setting in the main
+                   process. The worker then only validates the cache. This must match the
+                   search (Step 2 onward used the 256-px cache), or the final models would
+                   not be the models the hyperparameters were tuned for.
     param_dirs   : {False: noclahe_param_dir, True: clahe_param_dir}; the worker
                    loads its own gp_{mode}.pkl (selected hyperparameters) from the
                    dir matching its CLAHE setting -- nothing is hand-transcribed.
@@ -1756,10 +2002,8 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     from skopt import load as _skload
 
     dev = device or ("cuda" if _torch.cuda.is_available() else "cpu")
-    mode_str, cla_str = job.rsplit("_", 1)     # "3_CLAHE" -> ("3", "CLAHE")
-    mode = int(mode_str)
-    cla = (cla_str == "CLAHE")
-    tag = f"{mode}_{cla_str}"
+    mode, cla, seed, tag = parse_final_job(job)
+    os.makedirs(saved_dir, exist_ok=True)
     # Job-level resume: if this model already finished (trainres_{tag}.json exists),
     # skip it entirely -- so re-running the grid only trains what's missing. Set
     # force_retrain=True to redo it (also clears any stale resume checkpoint below).
@@ -1772,9 +2016,10 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
         for _p in (resume_path, os.path.join(saved_dir, f"best_{tag}")):
             if os.path.exists(_p):
                 os.remove(_p)
-    print(f"[WORKER] job={job} (mode={mode}, CLAHE={cla}) starting on {dev} "
+    print(f"[WORKER] job={job} (mode={mode}, CLAHE={cla}, seed={seed}) starting on {dev} "
           f"(num_workers={num_workers})", flush=True)
     start_time = time.time()
+    set_seed(seed)
 
     # Selected hyperparameters straight from the per-CLAHE BO result (batch was
     # optimized as an exponent -> 2**exp).
@@ -1785,28 +2030,24 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     val_iter = 12 if mode else 1
 
     # Dataset from the CLAHE cache (built once, reused). Balanced validation set:
-    # val_per_class images per class sampled from train with a fixed seed (79), so
-    # every model -- sequential or parallel -- sees the same split.
+    # val_per_class images per class, the same images for every model (balanced_val_split).
     cache_train = ensure_clahe_cache(os.path.join(data_root, 'train'),
-                                     clahe_cache_root, use_clahe=cla)
+                                     clahe_cache_root, use_clahe=cla,
+                                     short_side=cache_short_side)
     train_transform = make_transforms(clahe=cla, size=size, train=True, precomputed_clahe=True)
     eval_transform = make_transforms(clahe=cla, size=size, train=False, precomputed_clahe=True)
     train_full = datasets.ImageFolder(cache_train, transform=train_transform)
     val_full = datasets.ImageFolder(cache_train, transform=eval_transform)
-    _targets = _np.array(train_full.targets)
-    _rng = _np.random.default_rng(79)
-    _val_idx = _np.concatenate([
-        _rng.choice(_np.where(_targets == c)[0], size=val_per_class, replace=False)
-        for c in _np.unique(_targets)])
-    _is_val = _np.zeros(len(_targets), dtype=bool); _is_val[_val_idx] = True
-    val_set = Subset(val_full, _np.where(_is_val)[0].tolist())
-    train_set = Subset(train_full, _np.where(~_is_val)[0].tolist())
+    _tr_idx, _val_idx = balanced_val_split(train_full.targets, val_per_class)
+    val_set = Subset(val_full, _val_idx)
+    train_set = Subset(train_full, _tr_idx)
 
     model, _ = build_net(bayesian=mode, num_classes=num_classes, pretrained_prior=True,
                          prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma)
     train_loader = get_loader(train_set, batch_size=b, num_workers=num_workers)
     val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
-                            pin_memory=(dev == 'cuda'), prefetch_factor=4)
+                            pin_memory=(dev == 'cuda'),
+                            **({"prefetch_factor": 4} if num_workers > 0 else {}))
 
     save_path = os.path.join(saved_dir, f"best_{tag}")
     best_val_loss, best_acc, best_f1 = train(
@@ -1815,11 +2056,12 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
         val_loader=val_loader, best_path=save_path, inplace=True, output=True,
         kl_portion=kl, val_iter=val_iter, prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma,
         patience=patience, min_delta=min_delta,
-        resume_path=resume_path, ckpt_every=ckpt_every,
+        resume_path=resume_path, ckpt_every=ckpt_every, calib_batches=calib_batches,
         history_path=os.path.join(saved_dir, f"history_{tag}.json"))
 
     elapsed = time.time() - start_time
-    res = {"mode": mode, "clahe": cla, "best_val_loss": float(best_val_loss),
+    res = {"mode": mode, "clahe": cla, "seed": seed, "optimizer": opt.__name__,
+           "batch": b, "lr": lr, "kl_portion": kl, "best_val_loss": float(best_val_loss),
            "best_acc": float(best_acc), "best_f1": float(best_f1), "seconds": elapsed}
     with open(_res_file, "w") as _rf:
         json.dump(res, _rf, indent=2)
@@ -1911,7 +2153,8 @@ def _kl_sweep_worker(job, num_workers, log_path=None, *, param_dirs, results_dir
     val_set = Subset(val_full, _np.where(_is_val)[0].tolist())
     train_set = Subset(train_full, _np.where(~_is_val)[0].tolist())
     val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
-                            pin_memory=(dev == 'cuda'), prefetch_factor=4)
+                            pin_memory=(dev == 'cuda'),
+                            **({"prefetch_factor": 4} if num_workers > 0 else {}))
 
     model, _ = build_net(bayesian=mode, num_classes=num_classes, pretrained_prior=True,
                          prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma)

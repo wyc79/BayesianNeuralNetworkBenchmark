@@ -77,8 +77,8 @@ Every notebook has its outputs stripped, and the last commit that changed code i
 |---|---|---|
 | **Step 0** | mode-3 sanity run on real data | **PASSED 2026-09-21** (see below) |
 | **E1** | calibration budget, `calib_batches` x `T` | **RUN 2026-09-21** (see below) |
-| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **endpoints done 2026-09-24**; they disagree, so modes 1-3 are being searched too (see below) |
-| **E3** | final grid, 5 modes x 2 CLAHE | not run |
+| **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **DONE 2026-09-26**, per-mode, all 5 modes searched (see below) |
+| **E3** | final grid, 5 modes x 2 CLAHE | `code_final` rewritten 2026-09-26, ready to run (see below) |
 | **E4** | ⭐ central figure: stored vs per-sample BN per mode | not run |
 | **E5** | multi-seed, 3 seeds x modes 0/1/4 | not run |
 | **E6** | posterior-sigma sweep | not run |
@@ -247,17 +247,89 @@ asked for matched settings; R2-3 asks only that mode 4 not be handicapped, which
 
 ---
 
+## E2 results: all five modes, 2026-09-26
+
+Same protocol for every mode: 20 settings x 3 folds, F1 on the held-out scoring folds, best of 20
+(so optimistic). Fold-to-fold SD ~0.003-0.005.
+
+| | best F1 | selected setting | found at |
+|---|---|---|---|
+| mode 0 | 0.9901 | SGD, batch 8, lr 0.1 | (2026-09-24) |
+| mode 1 | **not seen** | SGD, batch 64, lr 0.020, kl 4.8e-4 | shared start point #6 |
+| mode 2 | 0.9818 | Adagrad, batch 16, lr 8.9e-3, kl 0.093 | shared start point #7 |
+| mode 3 | 0.9802 | Adam, batch 16, lr 5.5e-4, kl 2.7e-3 | guided point #15 |
+| mode 4 | 0.9764 | Adagrad, batch 16, lr 8.9e-3, kl 0.093 | shared start point #7 |
+
+- **Mode 1's log was empty**, so its scores are not checked yet. Read them from `checkpoint_1.pkl`
+  (the status cell in `code_bo_matched` prints them).
+- **Mode 0 vs the Bayesian backbones: ~0.01.** 2-3x the fold noise, likely real.
+- **Modes 2, 3, 4 differ by 0.002-0.005: inside the noise.** Do not rank them from the search.
+  E3/E5 decide.
+- **One setting fits all Bayesian backbones.** Start point #7 is best for modes 2 and 4 and
+  scores 0.9779 for mode 3. The choice is robust, not a lucky draw.
+- **The guided half added little** (mode 2: nothing beat the 10 start points; mode 3: +0.002).
+  The good region is easy to find: adaptive optimizers, lr ~5e-4 to 1e-2. 20 evaluations were
+  enough.
+- **Failures:** lr < ~1e-4 does not learn in 20 epochs (F1 0.3-0.6). Adam/RMSprop at lr >= 0.04
+  diverge (F1 0).
+- **NaN score_loss again** (mode 2 #10 fold 2, mode 3 #5 folds 2-3), normal accuracy. Cause:
+  float16 evaluation, logits past 65504 -> inf -> NaN. Fixed 2026-09-26, see below.
+- **Cost:** 0.4-0.5 h per evaluation with the shrunk cache (was ~2.4 h for mode 4).
+
+---
+
+## code_final rewritten, 2026-09-26
+
+The notebook dated from 2026-07-09, before every audit fix. As it was, it would have trained on
+the pre-audit hyperparameters and possibly reused pre-audit models and predictions. Changes:
+
+- **Inputs:** `revision_2026/params/clahe_pretrained_empirical_v2/`, read with `unpack_gp`
+  (the old unpacking crashed on mode 0's 3-D search space).
+- **Original-image arm uses the CLAHE-tuned settings** (decided 2026-09-26). The search ran on
+  CLAHE only; a second search would cost ~40 GPU-hours. **Methods must say so.**
+- **Outputs:** all under `revision_2026/final/<prior>/`. The old `saved_models/` and `eval_cache/`
+  would have been reused silently (job skip, warm start, cached predictions).
+- **Same image cache as the search:** 256-px shrunk cache on local disk, both CLAHE arms, train
+  and test.
+- **Seeds:** `set_seed`; job ids `<mode>_<CLAHE|original>[_s<seed>]`. E3 is seed 0 of E5, so E5
+  only adds seeds 1 and 2.
+- **Validation set:** 100 images per class (was 50), fixed seed 79, the same for every model. It
+  now also fits the temperature and picks the operating point.
+- **Evaluation:** corrected inference with BN calibration (64 images per draw, the E1 setting),
+  T=50. For modes 2-4 the same weights also go through stored BN statistics (E4). Reports
+  `balanced_accuracy` and `frac_pred_positive` next to accuracy, temperature-scaled metrics,
+  operating points, deferral curves, inference cost, and paired contrasts: each mode vs mode 0,
+  the CLAHE effect per mode, and the CLAHE x mode interaction (R1-2). All exploratory unless
+  pre-specified as the primary endpoint.
+- **Resources:** worker count and parallel jobs sized from the runtime (was hardcoded 12 / 3).
+- **Evaluation runs in bfloat16 (or float32), never float16** (`_eval_autocast`). Training is
+  unchanged (float16 + GradScaler), as tuned. Step 0 / E1 were measured in float16; the change
+  only removes overflow.
+
+Tests: 38/38 on CPU (10 new). Each new test fails when its bug is put back. The whole notebook
+was also run end to end on synthetic data (tiny images, 1 epoch, all 10 jobs).
+
+**Primary endpoint, pre-specified 2026-09-26 before any test result:** paired test-set F1
+difference, mode 4 - mode 0, CLAHE arm. Every other comparison is exploratory. The contrast
+cell prints it first.
+
+For the Methods section: final models train up to 100 epochs with plateau early stopping; the
+best-validation-loss checkpoint is kept. GPU runs are close but not bit-identical (cuDNN
+autotuning stays on).
+
+---
+
 ## Owed before the final grid, not after
 
 These are all evaluation-side. Running E3 or E7 without them means running them twice.
 
 | id | what | state |
 |---|---|---|
-| **St5** | ⭐ temperature-scaling baseline | **absent.** No `temperature` anywhere in `model_fcns.py`. If a temperature-scaled mode 0 matches mode 1's ECE, the clinical argument collapses, and a reviewer will ask |
-| **St6** | inference cost: latency, FLOPs, memory | **absent.** Only training `seconds` is recorded. This is the one axis where mode 1 wins outright |
-| **St3** | equal-mass ECE binning | **absent.** `m_ece` is 15 equal-width bins on 624 samples at ~95% accuracy, so nearly all mass lands in one bin |
-| **C16** | operating-point selection under asymmetric clinical loss | **partial.** `threshold` is a parameter but defaults to 0.5 and nothing selects it. The manuscript's promise to report operating characteristics is currently false |
-| **C14** | mode-0 deferral on max-probability confidence | **absent.** No deferral curve exists. `mc_predict` forces T=1 for a deterministic model, so BALD is 0 by construction and any epistemic comparison against mode 0 is rigged |
+| **St5** | ⭐ temperature-scaling baseline | **done 2026-09-26** (`fit_temperature`, `apply_temperature`; fitted on validation). Was absent. If a temperature-scaled mode 0 matches mode 1's ECE, the clinical argument collapses, and a reviewer will ask |
+| **St6** | inference cost: latency, FLOPs, memory | **done 2026-09-26** (`inference_cost`, includes per-draw BN calibration). Was absent. This is the one axis where mode 1 wins outright |
+| **St3** | equal-mass ECE binning | **done 2026-09-26** (`m_ece_mass`, reported as `ece_mass`; `ece` kept). Was absent. `m_ece` is 15 equal-width bins on 624 samples at ~95% accuracy, so nearly all mass lands in one bin |
+| **C16** | operating-point selection under asymmetric clinical loss | **done 2026-09-26** (`select_threshold`: Youden and sensitivity >= 0.95, chosen on validation). Was partial. `threshold` is a parameter but defaults to 0.5 and nothing selects it. The manuscript's promise to report operating characteristics is currently false |
+| **C14** | mode-0 deferral on max-probability confidence | **done 2026-09-26** (`deferral_curve` on 1 - max prob, entropy, and BALD for Bayesian modes only). Was absent. No deferral curve exists. `mc_predict` forces T=1 for a deterministic model, so BALD is 0 by construction and any epistemic comparison against mode 0 is rigged |
 
 ---
 
@@ -270,4 +342,6 @@ which put the email before E2.
 
 ## Next action
 
-Run Step 0. Nothing downstream of it means anything until it passes.
+1. Check mode 1's search scores (`checkpoint_1.pkl`).
+2. Run `code_final`: training cell, then the three evaluation cells.
+3. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
