@@ -3,7 +3,7 @@
 **Written 2026-09-21, after a two-month pause.** Companion to `04_PLAN.md`: the plan says what to do,
 this file says what is done. Update it whenever a phase item lands or an experiment runs.
 
-The short version: **Phase 1 is merged and verified. No experiment has been run on real data.**
+The short version: **Phase 1 is merged and verified. E3 (final Kermany grid) and the RSNA external test have run (updated 2026-10-05). Next: train on RSNA.**
 
 ---
 
@@ -69,22 +69,22 @@ is still nothing. If a reviewer wants resolution below 17%, that needs sub-block
 
 ---
 
-## Phase 2 — experiments: NOTHING RUN
-
-Every notebook has its outputs stripped, and the last commit that changed code is 2026-07-11.
+## Phase 2 — experiments
 
 | # | experiment | state |
 |---|---|---|
 | **Step 0** | mode-3 sanity run on real data | **PASSED 2026-09-21** (see below) |
 | **E1** | calibration budget, `calib_batches` x `T` | **RUN 2026-09-21** (see below) |
 | **E2** | BO on endpoints (modes 0 and 4), then match or per-mode | **DONE 2026-09-26**, per-mode, all 5 modes searched (see below) |
-| **E3** | final grid, 5 modes x 2 CLAHE | `code_final` rewritten 2026-09-26, ready to run (see below) |
-| **E4** | ⭐ central figure: stored vs per-sample BN per mode | not run |
+| **E3** | final grid, 5 modes x 2 CLAHE | **DONE 2026-09-28** (see "E3 results" below) |
+| **E4** | ⭐ central figure: stored vs per-sample BN per mode | **DONE 2026-09-28**, from the E3 models (see below) |
 | **E5** | multi-seed, 3 seeds x modes 0/1/4 | not run |
 | **E6** | posterior-sigma sweep | not run |
-| **E7** | calibration / UQ / clinical on the full test set | not run |
+| **E7** | calibration / UQ / clinical on the full test set | **DONE 2026-09-28**, from the E3 models (see below) |
 | **E8** | depth-ordered variants, k in {1,2} | unblocked (1.5 merged), not run |
 | ~~E9~~ | GroupNorm control | skipped by decision |
+| **E10** | RSNA external test: E3 models on RSNA, no retraining (R1-3) | **DONE 2026-10-04** (see below) |
+| **E11** | train the same grid on RSNA (R1-3, reviewer 1's "another dataset") | planned (see Next action) |
 
 The notebook scaffolding for Step 0 through E2 exists in `code_bo_matched.ipynb`. It has never been
 executed.
@@ -319,6 +319,69 @@ autotuning stays on).
 
 ---
 
+## E3 / E4 / E7 results: Kermany, 2026-09-28
+
+Seed 0, 5 modes x 2 CLAHE, 624 test images. Files: `revision_2026/final/pretrained_empirical/`
+(`test_results.json`, `test_contrasts.json`, `train_res.json`).
+
+| model | F1 | AUROC | bal. acc | ECE (mass) | ECE after temp. scaling |
+|---|---|---|---|---|---|
+| 0 original | 0.939 | 0.983 | 0.897 | 0.054 | 0.027 |
+| 1 original | 0.946 | 0.979 | 0.912 | 0.028 | 0.022 |
+| 2 original | 0.940 | 0.986 | 0.899 | 0.031 | 0.023 |
+| 3 original | 0.943 | 0.981 | 0.907 | 0.029 | 0.028 |
+| 4 original | 0.940 | 0.979 | 0.900 | 0.025 | 0.024 |
+| 0 CLAHE | 0.920 | 0.984 | 0.856 | 0.088 | 0.058 |
+| 1 CLAHE | 0.912 | 0.974 | 0.841 | 0.095 | 0.075 |
+| 2 CLAHE | 0.920 | 0.980 | 0.860 | 0.045 | 0.033 |
+| 3 CLAHE | 0.922 | 0.982 | 0.865 | 0.061 | 0.047 |
+| 4 CLAHE | **0.945** | 0.981 | **0.910** | 0.027 | 0.027 |
+
+- **Primary endpoint met:** F1 mode 4 - mode 0, CLAHE = **+0.025** (95% CI +0.008 to +0.042).
+  The fully Bayesian model no longer fails once BN inference is fixed.
+- **Original images: every mode ties with mode 0 on F1** (all CIs include 0).
+- **Calibration:** Bayesian backbones beat mode 0 on ECE (about -0.025 on original images, CIs exclude 0).
+  **But temperature scaling takes mode 0 from 0.054 to 0.027**, which closes most of the gap (St5).
+- **E4, stored BN statistics on the same weights:** modes 2-3 collapse to one class (balanced acc 0.50),
+  mode 4 drops to 0.71-0.78 (vs 0.90-0.91 corrected). This is the central figure.
+- **CLAHE lowers F1 by 0.02-0.03 for modes 0-3**; no effect on mode 4.
+- **Cost (St6), A100:** mode 0 0.6 ms/image, mode 1 25 ms, modes 2-4 about 3 s (50 draws + BN calibration).
+
+---
+
+## E10 results: RSNA external test, no retraining, 2026-10-04
+
+`code_external_rsna.ipynb`. All 14,863 RSNA images (8,851 Normal / 6,012 Lung Opacity; "No Lung
+Opacity / Not Normal" excluded). BN calibration, temperature and thresholds from Kermany only. Files:
+`rsna_test_results.json`, `rsna_test_contrasts.json`, `rsna_by_view.json`. All contrasts exploratory.
+
+| model | AUROC Kermany -> RSNA | RSNA bal. acc | RSNA sens / spec | ECE Kermany -> RSNA |
+|---|---|---|---|---|
+| 0 original | 0.983 -> **0.942** | 0.821 | 0.95 / 0.69 | 0.054 -> 0.150 |
+| 1 original | 0.979 -> 0.921 | 0.804 | 0.94 / 0.66 | 0.028 -> **0.077** |
+| 2 original | 0.986 -> 0.916 | 0.738 | 0.96 / 0.52 | 0.031 -> 0.204 |
+| 3 original | 0.981 -> 0.919 | **0.847** | 0.87 / 0.82 | 0.029 -> 0.085 |
+| 4 original | 0.979 -> 0.894 | 0.753 | 0.93 / 0.58 | 0.025 -> 0.142 |
+| 0 CLAHE | 0.984 -> 0.928 | 0.710 | 0.98 / 0.44 | 0.088 -> 0.294 |
+| 1 CLAHE | 0.974 -> 0.930 | 0.826 | 0.94 / 0.72 | 0.095 -> 0.155 |
+| 2 CLAHE | 0.980 -> 0.897 | 0.672 | 0.97 / 0.37 | 0.045 -> 0.271 |
+| 3 CLAHE | 0.982 -> 0.906 | 0.737 | 0.96 / 0.52 | 0.061 -> 0.207 |
+| 4 CLAHE | 0.981 -> 0.868 | 0.709 | 0.95 / 0.47 | 0.027 -> 0.213 |
+
+- **Every model drops** (AUROC about 0.98 -> 0.87-0.94). Mode 0 original transfers best on AUROC.
+- **Models over-call pneumonia:** RSNA is 40% positive, Kermany 74%. Most models flag 55-77% as positive,
+  so sensitivity stays high and specificity falls.
+- **Modes 1 and 3 keep the best calibration** (original: ECE 0.08-0.09 vs 0.15 for mode 0).
+- **Uncertainty rises on RSNA for every model, mode 0 included**, and is higher on errors. Deferring the
+  20% most uncertain raises accuracy 3-5 points for all models; mutual information is no better than
+  1 - max prob.
+- **CLAHE hurts on RSNA** for every mode except mode 1, mostly through calibration.
+- **View shortcut:** AP is 74% positive, PA 16%. Within one view AUROC is lower (mode 0 original:
+  0.94 overall, 0.92 AP, 0.88 PA). Report per-view numbers.
+- With n = 14,863 almost every CI excludes 0: judge by effect size.
+
+---
+
 ## Owed before the final grid, not after
 
 These are all evaluation-side. Running E3 or E7 without them means running them twice.
@@ -343,5 +406,37 @@ which put the email before E2.
 ## Next action
 
 1. Check mode 1's search scores (`checkpoint_1.pkl`).
-2. Run `code_final`: training cell, then the three evaluation cells.
-3. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
+2. ~~Run `code_final`~~ done 2026-09-28. ~~RSNA external test~~ done 2026-10-04.
+3. **E11, train on RSNA** (decided 2026-10-05):
+   - **Split done 2026-10-05:** `codes/split_rsna.py` (tests: `test_split_rsna.py`, 9/9) wrote
+     `codes/rsna_split.csv`, seed 79. Same two classes as Kermany ("No Lung Opacity / Not Normal"
+     not used). Test = 20% of every label x view stratum: **2,973** (1,770 NORMAL / 1,203 PNEUMONIA,
+     RSNA's own 40% positive). Train = random sample matching the Kermany train pool exactly:
+     **1,349 NORMAL + 3,883 PNEUMONIA = 5,232** (same size and same 74% positive);
+     `balanced_val_split` then holds out 100 per class. Remaining 6,658 images unused.
+     On Colab: `split_rsna.py labels.csv rsna_split.csv --materialize <unpacked rsna_test> <dst>`.
+   - **View shortcut is strong in the training sample:** PNEUMONIA is 78% AP, NORMAL 19% AP. Report
+     per-view results for E11 as for E10.
+   - **Done 2026-10-05:** one `DATASET = "kermany" | "rsna"` switch in `code_final` (default
+     "kermany": E3 paths unchanged). New cells: RSNA prep (validates the committed `codes/rsna_split.csv`
+     against `labels.csv` with `validate_split`, which is the source of truth; unpacks only the 8,205
+     used images; builds `/content/rsna_split/{train,test}` as symlinks, atomically), view check,
+     transferred-vs-trained. Code review + dry-run on placeholder files passed 2026-10-05
+     (`test_split_rsna.py` 12/12; Kermany paths unchanged). RSNA gets **its own cache folders**
+     (`ensure_local_cache` keys on the split name only, so an RSNA `train` would overwrite Kermany's
+     cache archive) and **its own `FINAL_ROOT`** (the worker skips jobs with an existing `trainres_*`
+     and warm-starts from `best_*`, so a shared folder would return Kermany models):
+     `clahe_cache_rsna/`, `/content/cxr_cache_rsna`, `revision_2026/final_rsna/`. Asserted in the notebook.
+   - Reuse the Kermany hyperparameters (state in Methods).
+   - **RSNA primary endpoint, pre-specified 2026-10-05 before any RSNA-trained result:** the same
+     contrast as Kermany, paired test-set F1 difference, mode 4 - mode 0, CLAHE arm. All else exploratory.
+   - **To run:** commit + push `split_rsna.py`, `rsna_split.csv`, `code_final.ipynb` (Colab pulls them
+     from GitHub); set `DATASET = "rsna"`; run all cells. About 59 GPU-hours of jobs, as for E3.
+   - Compare transferred vs RSNA-trained models on the RSNA test split only (filter the E10 predictions
+     by file name, no rerun). E10 on all 14,863 images stays the main external-validation result.
+   - Training size **decided 2026-10-05: size-matched to Kermany** (only the population differs, and
+     the Kermany-tuned hyperparameters stay valid). Full pool optional later, modes 0/1 only.
+   - Optional: "No Lung Opacity / Not Normal" as a hard-negative probe at evaluation only
+     (needs `prep_rsna.py` to convert those images; no training).
+4. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
+5. Update the response letter (R1-3, R2-6, summary table): "we decline a second dataset" no longer holds.
