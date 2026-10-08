@@ -85,7 +85,7 @@ is still nothing. If a reviewer wants resolution below 17%, that needs sub-block
 | ~~E9~~ | GroupNorm control | skipped by decision |
 | **E10** | RSNA external test: E3 models on RSNA, no retraining (R1-3) | **DONE 2026-10-04** (see below) |
 | **E11** | train the same grid on RSNA (R1-3, reviewer 1's "another dataset") | planned (see Next action) |
-| **E12** | reverse external test: E11 (RSNA-trained) models on Kermany, no retraining | notebook ready 2026-10-07, needs E11 (see Next action) |
+| **E12** | reverse external test: E11 (RSNA-trained) models on Kermany, no retraining | **DONE 2026-10-08** (see below) |
 
 The notebook scaffolding for Step 0 through E2 exists in `code_bo_matched.ipynb`. It has never been
 executed.
@@ -380,6 +380,37 @@ Opacity / Not Normal" excluded). BN calibration, temperature and thresholds from
 - **View shortcut:** AP is 74% positive, PA 16%. Within one view AUROC is lower (mode 0 original:
   0.94 overall, 0.92 AP, 0.88 PA). Report per-view numbers.
 - With n = 14,863 almost every CI excludes 0: judge by effect size.
+
+---
+
+## E12 results: RSNA-trained models on Kermany, 2026-10-08
+
+`code_external_kermany.ipynb`. All 5,856 Kermany images (73% positive). BN calibration, temperature and
+thresholds from RSNA only. Files in `final_rsna/pretrained_empirical/`: `kermany_test_results.json`,
+`kermany_test_contrasts.json`, `mode3_check.json`, `kermany_trained_vs_transferred.json`. All exploratory.
+
+| model | AUROC | bal. acc | pred. positive | spec | ECE (mass) |
+|---|---|---|---|---|---|
+| 0 original | 0.895 | 0.793 | 0.73 | 0.70 | 0.071 |
+| 1 original | 0.887 | 0.798 | 0.58 | 0.86 | 0.061 |
+| 2 original | 0.910 | 0.555 | 0.97 | 0.11 | 0.193 |
+| 3 original | **0.913** | 0.682 | 0.88 | 0.39 | 0.090 |
+| 4 original | 0.840 | 0.567 | 0.96 | 0.14 | 0.161 |
+| 0 CLAHE | 0.908 | **0.826** | 0.66 | 0.82 | 0.053 |
+| 1 CLAHE | 0.912 | 0.792 | 0.48 | 0.95 | 0.086 |
+| 2 CLAHE | 0.879 | 0.643 | 0.89 | 0.32 | 0.078 |
+| 3 CLAHE | 0.858 | 0.615 | 0.92 | 0.25 | 0.122 |
+| 4 CLAHE | 0.903 | 0.715 | 0.85 | 0.46 | **0.026** |
+
+- **Mode 3 is not best both ways.** E10: mode 3 original best balanced accuracy. E12: best AUROC
+  (vs mode 0 +0.018, CI excludes 0) but balanced accuracy 6th of 10 (vs mode 0 -0.111).
+- **Bayesian backbones (modes 2-4) over-call pneumonia on Kermany:** 85-97% predicted positive, specificity
+  0.11-0.46. Modes 0/1 stay near the true rate. AUROC is similar, so ranking survives; the outputs shift.
+  RSNA-chosen Youden thresholds do not fix it. Same pattern in E10, where mode 3 original was the exception.
+- **Temperature fitted on RSNA val is ~1 for modes 2-4:** they look calibrated in-domain and become
+  overconfident only under shift.
+- **Same 624 test images, RSNA-trained vs Kermany-trained:** AUROC drops 0.05-0.12 for every model;
+  balanced accuracy drops 0.04-0.12 for modes 0/1, 0.13-0.27 for modes 2-4.
 
 ---
 
