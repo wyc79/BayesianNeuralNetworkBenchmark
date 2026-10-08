@@ -85,6 +85,7 @@ is still nothing. If a reviewer wants resolution below 17%, that needs sub-block
 | ~~E9~~ | GroupNorm control | skipped by decision |
 | **E10** | RSNA external test: E3 models on RSNA, no retraining (R1-3) | **DONE 2026-10-04** (see below) |
 | **E11** | train the same grid on RSNA (R1-3, reviewer 1's "another dataset") | planned (see Next action) |
+| **E12** | reverse external test: E11 (RSNA-trained) models on Kermany, no retraining | notebook ready 2026-10-07, needs E11 (see Next action) |
 
 The notebook scaffolding for Step 0 through E2 exists in `code_bo_matched.ipynb`. It has never been
 executed.
@@ -438,5 +439,18 @@ which put the email before E2.
      the Kermany-tuned hyperparameters stay valid). Full pool optional later, modes 0/1 only.
    - Optional: "No Lung Opacity / Not Normal" as a hard-negative probe at evaluation only
      (needs `prep_rsna.py` to convert those images; no training).
-4. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
-5. Update the response letter (R1-3, R2-6, summary table): "we decline a second dataset" no longer holds.
+4. **E12, RSNA-trained models on Kermany** (added 2026-10-07; run after E11): `code_external_kermany.ipynb`.
+   Checks if the E10 findings (mode 3 best balanced accuracy, modes 1/3 best calibration) hold in
+   the reverse direction.
+   - Test set: all 5,856 Kermany images (train + test), as E10 used all RSNA. None was seen by the
+     RSNA-trained models. `KERMANY_EVAL_SPLITS = ("test",)` gives the 624 only.
+   - BN calibration, temperature and thresholds from RSNA train/val only (E11's validation set).
+   - Little prevalence shift this way: RSNA train sample is 74% positive, Kermany 73% (all) / 62.5% (test).
+   - Kermany has several images per patient; the bootstrap resamples images, so CIs are a bit narrow.
+   - Outputs in `final_rsna/.../`: `kermany_test_results.json`, `kermany_test_contrasts.json`,
+     `mode3_check.json` (E3/E10/E11/E12 ranking of all 10 models + paired mode 3 vs each mode on
+     both external sets), `kermany_trained_vs_transferred.json` (same 624 test images).
+   - Dry run on synthetic data (CPU, tiny images, fake checkpoints) passed 2026-10-07.
+   - All contrasts exploratory.
+5. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
+6. Update the response letter (R1-3, R2-6, summary table): "we decline a second dataset" no longer holds.
