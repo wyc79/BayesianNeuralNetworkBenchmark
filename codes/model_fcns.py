@@ -1957,7 +1957,7 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
                         train_prior="empirical", bn_prior_sigma=1.0, epochs=100,
                         patience=10, min_delta=1e-3, size=224, device=None,
                         force_retrain=False, ckpt_every=1, cache_short_side=None,
-                        calib_batches=2):
+                        calib_batches=2, posterior_init_scale=1.0):
     """Top-level worker for run_modes_parallel: train ONE (mode, CLAHE) model to
     completion, then write its result. This is the final-training analogue of
     _select_hyper_worker -- module-level so 'spawn' children can pickle it by
@@ -1979,6 +1979,9 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     patience/min_delta : early stopping, forwarded to train() -- stop after
                    `patience` validated epochs with no >min_delta (relative) drop
                    in val_loss.
+    posterior_init_scale : multiplies the initial posterior sigma (set_posterior_sigma).
+                   E6 sweeps it. Use a separate saved_dir per value: the job skip and
+                   warm-start key on the tag only, not on this setting.
 
     Like _select_hyper_worker, stdout/stderr are redirected to log_path (when set)
     so each run's [INFO]/[PROGRESS]/[EARLYSTOP] lines stay visible while several
@@ -2026,7 +2029,8 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     gp = _skload(os.path.join(param_dirs[cla], f"gp_{mode}.pkl"))
     opt, b, lr, kl = unpack_gp(gp)
     print(f"[META] mode={mode}, CLAHE={cla} | opt={opt.__name__}, batch={b}, "
-          f"lr={lr:.2e}, kl_portion={kl:.4f}", flush=True)
+          f"lr={lr:.2e}, kl_portion={kl:.4f}, posterior_init_scale={posterior_init_scale:g}",
+          flush=True)
     val_iter = 12 if mode else 1
 
     # Dataset from the CLAHE cache (built once, reused). Balanced validation set:
@@ -2043,7 +2047,8 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
     train_set = Subset(train_full, _tr_idx)
 
     model, _ = build_net(bayesian=mode, num_classes=num_classes, pretrained_prior=True,
-                         prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma)
+                         prior_sigma=train_prior, bn_prior_sigma=bn_prior_sigma,
+                         posterior_init_scale=posterior_init_scale)
     train_loader = get_loader(train_set, batch_size=b, num_workers=num_workers)
     val_loader = DataLoader(val_set, batch_size=256, shuffle=False, num_workers=num_workers,
                             pin_memory=(dev == 'cuda'),
@@ -2061,7 +2066,8 @@ def _train_final_worker(job, num_workers, log_path=None, *, param_dirs, saved_di
 
     elapsed = time.time() - start_time
     res = {"mode": mode, "clahe": cla, "seed": seed, "optimizer": opt.__name__,
-           "batch": b, "lr": lr, "kl_portion": kl, "best_val_loss": float(best_val_loss),
+           "batch": b, "lr": lr, "kl_portion": kl, "posterior_init_scale": posterior_init_scale,
+           "best_val_loss": float(best_val_loss),
            "best_acc": float(best_acc), "best_f1": float(best_f1), "seconds": elapsed}
     with open(_res_file, "w") as _rf:
         json.dump(res, _rf, indent=2)
