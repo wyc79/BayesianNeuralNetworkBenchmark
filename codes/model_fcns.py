@@ -504,6 +504,23 @@ def loss_fcn_train(bayes, model, pred, y, num_classes, kl_portion=0.1):
         kl = bnn.modules.loss.BKLLoss(reduction="mean", last_layer_only=False)(model)
     return (1 - kl_portion) * nll(pred, y) + kl_portion * kl
 
+
+def effective_kl_weight(kl_portion, n_train, n_stochastic):
+    """lambda_eff = p N / ((1 - p) n): the multiplier on the dataset-scaled KL (KL_sum / N).
+
+    loss_fcn_train minimises (1-p) NLL + p KL_sum/n with a per-parameter mean KL. Dividing by
+    (1-p) gives NLL + lambda_eff * KL_sum/N, the form used in the tempering literature
+    (lambda_eff = 1 is the untempered ELBO). Reported per variant in Table 1 for R1-7.
+    n_train = training images used (N); n_stochastic = bayes_param_count (n). Mode 0 (no
+    stochastic parameters) returns 0."""
+    p = float(kl_portion)
+    if not 0.0 <= p < 1.0:
+        raise ValueError(f"kl_portion must be in [0, 1): got {p}")
+    if n_stochastic == 0 or p == 0.0:
+        return 0.0
+    return p * n_train / ((1.0 - p) * n_stochastic)
+
+
 def get_loader(dataset, batch_size, class_weight=None, **kwargs):
     n = len(dataset)
     # Read labels directly instead of iterating the dataset, which would run the
@@ -1240,6 +1257,73 @@ def paired_bootstrap_contrast(metric_fn, labels, probs_list, weights,
     lo, hi = np.nanpercentile(stats, [100 * alpha / 2, 100 * (1 - alpha / 2)])
     p = 2.0 * min(np.mean(stats <= 0), np.mean(stats >= 0))
     return float(point), float(lo), float(hi), float(min(p, 1.0))
+
+
+def mcnemar_discordant(labels, pred_a, pred_b, threshold=0.5):
+    """Discordant counts for two models scored on the SAME images (R1-5).
+
+    pred_a / pred_b are hard labels, a 1-D vector of P(class 1), or (n, classes) probabilities
+    (argmax, or P(class 1) >= threshold for 2 classes). Returns the 2x2 error table (both_wrong, only_a_wrong = b,
+    only_b_wrong = c), McNemar's chi2 = (b-c)^2/(b+c), the exact two-sided binomial p over
+    the discordant pairs, and the per-image error correlation (phi between the two 0/1 error
+    indicators): the quantity the paired-difference sample-size sentence needs."""
+    from math import comb
+    labels = np.asarray(labels)
+    def _hard(p):
+        p = np.asarray(p)
+        if p.ndim == 1:
+            if p.dtype.kind == "f" and not set(np.unique(p)) <= {0.0, 1.0}:
+                return (p >= threshold).astype(int)        # P(class 1), not hard labels
+            return p.astype(int)
+        return (p[:, 1] >= threshold).astype(int) if p.shape[1] == 2 else p.argmax(1)
+    ea, eb = _hard(pred_a) != labels, _hard(pred_b) != labels
+    b, c = int(np.sum(ea & ~eb)), int(np.sum(~ea & eb))
+    m = b + c
+    chi2 = (b - c) ** 2 / m if m else 0.0
+    k = min(b, c)
+    p_exact = min(1.0, 2.0 * sum(comb(m, i) for i in range(k + 1)) * 0.5 ** m) if m else 1.0
+    if ea.std() > 0 and eb.std() > 0:
+        corr = float(np.corrcoef(ea.astype(float), eb.astype(float))[0, 1])
+    else:
+        corr = float("nan")
+    return {"n": int(len(labels)), "errors_a": int(ea.sum()), "errors_b": int(eb.sum()),
+            "both_wrong": int(np.sum(ea & eb)), "only_a_wrong": b, "only_b_wrong": c,
+            "discordant": m, "mcnemar_chi2": float(chi2), "p_exact": float(p_exact),
+            "error_correlation": corr}
+
+
+def seed_summary(labels, probs_by_mode_seed, metric_fns, ref_mode=0):
+    """Across-seed variability of each model and of each paired difference (E5; R1-4/5/6, R2-4).
+
+    probs_by_mode_seed: {mode: {seed: mean_probs}} on the SAME test images, aligned to labels.
+    metric_fns: {name: fn(labels, probs)}. The bootstrap intervals elsewhere capture test-set
+    sampling only; this captures initialisation and data-order variance, which is the other
+    component. Returns
+      per_mode[mode][metric]: values (seed order), mean, sd (ddof=1, nan with one seed), n_seeds
+      paired_vs_ref[mode][metric]: per_seed {seed: metric(mode) - metric(ref_mode)} over the
+        seeds both modes have, mean, sd, n_seeds, and sign_agreement (every seed gives the same
+        non-zero sign). A primary endpoint whose sign flips across seeds is not a finding."""
+    labels = np.asarray(labels)
+    def _stats(vals):
+        v = np.asarray(vals, dtype=float)
+        return {"mean": float(v.mean()), "sd": float(v.std(ddof=1)) if len(v) > 1 else float("nan"),
+                "n_seeds": int(len(v))}
+    scores = {m: {s: {k: float(fn(labels, p)) for k, fn in metric_fns.items()}
+                  for s, p in sorted(d.items())} for m, d in probs_by_mode_seed.items()}
+    per_mode = {m: {k: {"values": [scores[m][s][k] for s in scores[m]], **_stats(
+        [scores[m][s][k] for s in scores[m]])} for k in metric_fns} for m in scores}
+    paired = {}
+    for m in scores:
+        if m == ref_mode or ref_mode not in scores:
+            continue
+        shared = [s for s in scores[m] if s in scores[ref_mode]]
+        paired[m] = {}
+        for k in metric_fns:
+            d = {s: scores[m][s][k] - scores[ref_mode][s][k] for s in shared}
+            v = np.array(list(d.values()))
+            paired[m][k] = {"per_seed": d, **_stats(v),
+                            "sign_agreement": bool(len(v) and (np.all(v > 0) or np.all(v < 0)))}
+    return {"per_mode": per_mode, "paired_vs_ref": paired, "ref_mode": ref_mode}
 
 
 def summarize_predictions(probs_mc, labels, num_classes=2,

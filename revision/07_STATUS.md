@@ -5,6 +5,49 @@ this file says what is done. Update it whenever a phase item lands or an experim
 
 The short version: **Phase 1 is merged and verified. E3 (final Kermany grid) and the RSNA external test have run (updated 2026-10-05). Next: train on RSNA.**
 
+**Update 2026-11-18.** E3, E10, E11, E12 are all done. Both response letters are drafted (`10_Response_R1.md`,
+`11_Response_R2.md`), the consolidated manuscript change list is `12_Manuscript_Changes.md`, and the code for
+every remaining analysis is in `code_final.ipynb` (41/41 tests pass). What is left is one GPU day (E5) and writing.
+
+## Run tomorrow (2026-11-18): E5 and the reviewer analyses
+
+**Before opening Colab: `git add codes/ revision/ && git commit && git push`.** The notebook pulls
+`model_fcns.py` from GitHub (cell 2) and its stale-copy guard now requires `effective_kl_weight`,
+`mcnemar_discordant` and `seed_summary`; an unpushed repo stops the run with that message.
+
+1. `code_final.ipynb`, `DATASET = "kermany"`, run all cells. Already set: `SEEDS = [0, 1, 2]`,
+   `TRAIN_MODES = [0, 1, 4]`, `E6` off. Trains 12 jobs (seed 0 is skipped as done), in this order:
+   original arm seed 1 (modes 0, 1, 4), original seed 2, CLAHE modes 0 and 4 (seeds 1, 2), CLAHE mode 1
+   (seeds 1, 2). About 1 GPU-hour each; mode 4 is the slow one. Resumable: if time runs out, stop after
+   any job and the summary uses what exists. The first 6 jobs (original arm) are the ones the letter
+   cannot do without; the next 4 (CLAHE 0 and 4) cover the Kermany primary endpoint.
+2. Same notebook, `DATASET = "rsna"`, run all cells. Same 12 jobs on RSNA.
+3. The new cells after the paired contrasts write, per dataset, into `FINAL_ROOT`:
+   `seed_summary.json` (R1-4/5/6, R2-4), `mcnemar.json` (R1-5), `table1_lambda_eff.json` (R1-7), and for
+   RSNA `supp_table_by_view.md` (R1-3, R2-6). They run on whatever models exist, so they also work on a
+   partial E5.
+4. Then fill the **[E5]** brackets in `11_Response_R2.md` R2-4 and the E5 sentence in `10_Response_R1.md`
+   R1-4/5/6 from `seed_summary.json`; lambda_eff values into R1-7 and R2-3; McNemar correlation into the
+   R1-5 sample-size sentence. Letter number to confirm: the deferral gain ("4 to 6 points", from
+   `08_Results_Summary.md`) against the `deferral` entries in `test_results.json`.
+
+**Decisions for you** (each has a default already written into the drafts):
+- **E6 sensitivity sweep:** off; R1-8 and R2-3 use option (b) (limitation). Note that E6 as coded (`POST_SCALE`)
+  varies the INITIAL POSTERIOR sigma, not the prior sigma; a prior-scale sweep would need a new `PRIOR_SCALE`
+  knob (not written). Either is about 6 GPU-hours on Kermany; the letter must name the quantity varied.
+- **Rotation range:** kept at +/-15 with the defending sentence (R1-9). Changing it means retraining everything.
+- **E8 depth ladder (R2-3's "intermediate architectures"):** declined in the R2 draft with reasons. This is the
+  one explicit reviewer request tomorrow's run does not cover. Running it needs worker support for
+  `last_k_blocks` in `code_final.ipynb` (not written) plus 2 to 4 GPU-hours.
+- **Explainability (3.9 / 4.8):** keep only if integrated gradients are re-run on corrected models; else drop.
+- **Repo public + revoke the Kaggle API key in `code_select_resnet.ipynb` history** before resubmission (R1-12).
+
+Independent review 2026-11-18 (fresh agent, read-only): 15 findings, all applied (E6 mis-described as a prior sweep;
+parameter shares used the 1000-class denominator; by-view cell ran before its producer; unresolved brackets; MC-seed
+wording; section numbers). Code added 2026-11-18 (`codes/model_fcns.py`, tests in `test_model_fcns.py`, 41/41 on CPU): `effective_kl_weight`
+(R1-7), `mcnemar_discordant` (R1-5), `seed_summary` (E5). `code_final.ipynb`: SEEDS/TRAIN_MODES for E5, job
+ordering, four analysis cells, stale guard extended; every new cell dry-run on synthetic predictions.
+
 ---
 
 ## Phase 1 — code fixes: DONE except 1.5
@@ -483,5 +526,5 @@ which put the email before E2.
      both external sets), `kermany_trained_vs_transferred.json` (same 624 test images).
    - Dry run on synthetic data (CPU, tiny images, fake checkpoints) passed 2026-10-07.
    - All contrasts exploratory.
-5. E5: set `SEEDS = [1, 2]`, `TRAIN_MODES = [0, 1, 4]` (or all five; runs are cheap now).
-6. Update the response letter (R1-3, R2-6, summary table): "we decline a second dataset" no longer holds.
+5. E5: **set in the notebook 2026-11-18** (`SEEDS = [0, 1, 2]`, `TRAIN_MODES = [0, 1, 4]`); see "Run tomorrow" at the top.
+6. Response letters: done in `10_Response_R1.md` and `11_Response_R2.md` (2026-11-18); `01_Response_to_Reviewers.md` is superseded where they differ.

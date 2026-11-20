@@ -1,5 +1,5 @@
 """
-Smoke test for model_fcns.py — run in the `torch` conda env (or Colab).
+Smoke test for model_fcns.py: run in the `torch` conda env (or Colab).
 
     conda activate torch
     python test_model_fcns.py
@@ -960,6 +960,86 @@ def t_inference_cost():
     assert c1["calib_images_per_draw"] == 0, "mode 1 has a deterministic backbone: no calibration"
 
 
+def t_effective_kl_weight():
+    """R1-7: lambda_eff = p N / ((1 - p) n) is the multiplier on the dataset-scaled KL
+    (KL_sum / N) once (1-p) NLL + p KL_sum/n is divided by (1-p). Mode 0 has no posterior
+    and gets 0."""
+    assert fcns.effective_kl_weight(0.5, 1000, 1000) == 1.0
+    assert fcns.effective_kl_weight(0.0, 5032, 0) == 0.0          # mode 0
+    assert fcns.effective_kl_weight(0.1, 5032, 0) == 0.0          # no stochastic parameters
+    p, N, n, nll, kl_sum = 0.093, 5032, 23_510_000, 0.37, 8.1e5
+    lam = fcns.effective_kl_weight(p, N, n)
+    objective = (1 - p) * nll + p * kl_sum / n
+    assert np.isclose(objective, (1 - p) * (nll + lam * kl_sum / N))
+    for bad in (1.0, -0.1):
+        try:
+            fcns.effective_kl_weight(bad, N, n); raise AssertionError(f"accepted p={bad}")
+        except ValueError:
+            pass
+
+
+def t_mcnemar_discordant():
+    """R1-5: discordant counts between two models on the same images, the McNemar statistic,
+    and the per-image error correlation that the sample-size sentence uses."""
+    labels = np.array([0, 0, 0, 0, 1, 1, 1, 1, 1, 1])
+    pred_a = np.array([0, 0, 1, 0, 1, 1, 0, 1, 1, 0])   # wrong on images 2, 6, 9
+    pred_b = np.array([0, 1, 1, 0, 1, 1, 1, 0, 1, 1])   # wrong on images 1, 2, 7
+    r = fcns.mcnemar_discordant(labels, pred_a, pred_b)
+    assert r["n"] == 10 and r["errors_a"] == 3 and r["errors_b"] == 3
+    assert r["both_wrong"] == 1                        # image 2
+    assert r["only_a_wrong"] == 2 and r["only_b_wrong"] == 2   # b = c = 2
+    assert r["discordant"] == 4
+    assert np.isclose(r["mcnemar_chi2"], 0.0)          # b == c -> no asymmetry
+    assert np.isclose(r["p_exact"], 1.0)
+    # error correlation: phi between the two 0/1 error indicators
+    ea, eb = (pred_a != labels).astype(float), (pred_b != labels).astype(float)
+    assert np.isclose(r["error_correlation"], np.corrcoef(ea, eb)[0, 1])
+    # probabilities are accepted in place of hard predictions (threshold 0.5)
+    pa = np.stack([1 - pred_a, pred_a], 1).astype(float)
+    pb = np.stack([1 - pred_b, pred_b], 1).astype(float)
+    assert fcns.mcnemar_discordant(labels, pa, pb) == r
+    # a 1-D vector of P(class 1) is thresholded, not truncated to zeros
+    assert fcns.mcnemar_discordant(labels, pa[:, 1] * 0.9 + 0.05, pb[:, 1] * 0.9 + 0.05) == r
+    # identical models: nothing discordant, correlation 1, exact p = 1
+    same = fcns.mcnemar_discordant(labels, pred_a, pred_a)
+    assert same["discordant"] == 0 and same["error_correlation"] == 1.0 and same["p_exact"] == 1.0
+    # one-sided asymmetry: a wrong on 6 extra images, b on none -> small p
+    la = np.zeros(40, int); pa1 = np.r_[np.ones(6, int), np.zeros(34, int)]; pb1 = np.zeros(40, int)
+    asym = fcns.mcnemar_discordant(la, pa1, pb1)
+    assert asym["only_a_wrong"] == 6 and asym["only_b_wrong"] == 0
+    assert np.isclose(asym["p_exact"], 2 * 0.5 ** 6)   # two-sided exact binomial
+
+
+def t_seed_summary():
+    """E5 (R1-4/5/6, R2-4): mean and SD across training seeds per mode, and the paired
+    difference vs mode 0 computed WITHIN each seed, with a sign-agreement flag."""
+    labels = np.array([0] * 5 + [1] * 5)
+    def probs(wrong):           # perfect predictions except the listed images
+        p = np.stack([1 - labels, labels], 1).astype(float)
+        p[wrong] = 1 - p[wrong]
+        return p
+    by_mode_seed = {0: {0: probs([0, 1]), 1: probs([0, 1, 2]), 2: probs([0])},
+                    1: {0: probs([0]), 1: probs([0, 1]), 2: probs([])},
+                    4: {0: probs([0, 1, 2]), 1: probs([0]), 2: probs([0, 1, 2, 3])}}
+    s = fcns.seed_summary(labels, by_mode_seed, {"accuracy": fcns.m_accuracy}, ref_mode=0)
+    acc0 = s["per_mode"][0]["accuracy"]
+    assert acc0["values"] == [0.8, 0.7, 0.9] and acc0["n_seeds"] == 3
+    assert np.isclose(acc0["mean"], 0.8) and np.isclose(acc0["sd"], np.std([0.8, 0.7, 0.9], ddof=1))
+    d1 = s["paired_vs_ref"][1]["accuracy"]
+    assert d1["per_seed"] == {0: 0.1, 1: 0.1, 2: 0.1} or np.allclose(list(d1["per_seed"].values()), 0.1)
+    assert d1["sign_agreement"] is True and np.isclose(d1["mean"], 0.1)
+    d4 = s["paired_vs_ref"][4]["accuracy"]
+    assert np.allclose([d4["per_seed"][k] for k in (0, 1, 2)], [-0.1, 0.2, -0.3])
+    assert d4["sign_agreement"] is False
+    assert 0 not in s["paired_vs_ref"]                      # reference is not compared to itself
+    # a mode with one seed: SD undefined, pairing only over shared seeds
+    one = fcns.seed_summary(labels, {0: by_mode_seed[0], 1: {1: probs([])}},
+                            {"accuracy": fcns.m_accuracy})
+    assert one["per_mode"][1]["accuracy"]["n_seeds"] == 1 and np.isnan(one["per_mode"][1]["accuracy"]["sd"])
+    assert list(one["paired_vs_ref"][1]["accuracy"]["per_seed"]) == [1]
+    assert np.isclose(one["paired_vs_ref"][1]["accuracy"]["per_seed"][1], 0.3)
+
+
 if __name__ == "__main__":
     print(f"torch {torch.__version__} | device {DEVICE}\n")
     check("build_net + forward (bayes 0/1/2/3/4)", t_build_and_forward)
@@ -1000,6 +1080,9 @@ if __name__ == "__main__":
     check("final job ids + fixed validation split", t_final_job_ids_and_val_split)
     check("final worker: seed-reproducible, shrunk cache, v2 params", t_train_final_worker_seed_and_cache)
     check("inference cost incl. per-draw BN calibration (St6)", t_inference_cost)
+    check("effective KL weight lambda_eff (R1-7)", t_effective_kl_weight)
+    check("McNemar discordant counts + error correlation (R1-5)", t_mcnemar_discordant)
+    check("seed summary: across-seed mean/SD + within-seed paired diffs (E5)", t_seed_summary)
     n_ok = sum(ok for _, ok in results)
     print(f"\n==== {n_ok}/{len(results)} checks passed ====")
     raise SystemExit(0 if n_ok == len(results) else 1)
